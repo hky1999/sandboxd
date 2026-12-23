@@ -1544,6 +1544,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		err := errord.ToGRPCf(errord.ErrUnavailable, "distillfs recovery is incomplete")
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, err
 	}
+	timing := newRestoreTiming(request.CheckpointInfo != nil)
 	startReq := proto.Clone(request).(*runtime.StartRequest)
 	checkpointDir := ""
 	var err error
@@ -1555,6 +1556,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 		}
 	}
+	timing.mark("input")
 	processUser, err := resolveProcessUser(startReq.ProcessUser)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
@@ -1730,11 +1732,13 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 
+	timing.mark("validate")
 	releaseRestore, err := h.acquireRestoreAdmission(ctx, startReq.Runtime, checkpointDir)
 	if err != nil {
 		return &runtime.StartResponse{Code: -1, Message: err.Error()}, errord.ToGRPC(err)
 	}
 	defer releaseRestore()
+	timing.mark("admission")
 	if err := h.checkStartRuntimeAdmission(ctx, startReq.Runtime, checkpointDir); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
@@ -1761,6 +1765,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 	}
 
+	timing.mark("health")
 	sandboxID, err := h.sandboxManager.ReserveID(startReq.SandboxID)
 	if err != nil {
 		return &runtime.StartResponse{
@@ -1893,19 +1898,25 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		h.sandboxManager.ReleaseID(sandboxID)
 	}()
 
+	timing.mark("reserve")
 	fsCh := make(chan fsPrepareResult, 1)
 	resourceCh := make(chan resourcePrepareResult, 1)
 	go func() {
+		start := timing.now()
 		preparedFS, err := h.fsMgr.Prepare(ctx, startReq)
+		if timing != nil {
+			timing.fs = time.Since(start)
+		}
 		fsCh <- fsPrepareResult{fs: preparedFS, err: err}
 	}()
 	go func() {
-		resources, err := h.prepareStartResources(startReq.Runtime, sandboxID)
+		resources, err := h.prepareStartResources(startReq.Runtime, sandboxID, timing)
 		resourceCh <- resourcePrepareResult{resources: resources, err: err}
 	}()
 
 	fsResult := <-fsCh
 	resourceResult := <-resourceCh
+	timing.mark("prepare")
 	preparedFilesystem = fsResult.fs
 	if preparedFilesystem != nil {
 		defer preparedFilesystem.releaseHostPaths()
@@ -1999,6 +2010,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		aclRegistered = true
 	}
+	timing.mark("policy")
 	sandboxFiles, err = h.prepareSandboxFiles(
 		sandboxID,
 		defaults,
@@ -2072,6 +2084,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 		}
 		xpuRuntimeAttempted = true
 	}
+	timing.mark("files")
 	if err := h.startSandboxRuntime(ctx, startReq.Runtime, runtimeConfig); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
@@ -2079,6 +2092,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 			ID:      "",
 		}, startFailure(ctx, "runtime start ("+startReq.Runtime+")", err)
 	}
+	timing.mark("runtime")
 	runtimeStarted = true
 
 	// If Ports are specified, set up DNAT rules using sandbox IP from startSandboxRuntime.
@@ -2110,6 +2124,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	if xpuRuntimeAttempted {
 		sandboxMetadata.Labels = copyStringMap(startReq.Labels)
 	}
+	timing.mark("commit")
 	if err := h.storeStartMetadata(ctx, sandboxMetadata, aclEnabled); err != nil {
 		return &runtime.StartResponse{
 			Code:    -1,
@@ -2124,6 +2139,7 @@ func (h *sandboxService) Start(ctx context.Context, request *runtime.StartReques
 	})
 	startSucceeded = true
 	managedCommitted = true
+	timing.report(sandboxID)
 	return &runtime.StartResponse{
 		Code:      0,
 		Message:   "Succeed",

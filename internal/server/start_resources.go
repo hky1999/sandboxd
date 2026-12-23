@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
@@ -31,7 +32,7 @@ type preparedStartResources struct {
 	network   *networkmanager.NetResource
 }
 
-func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string) (*preparedStartResources, error) {
+func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string, timing *restoreTiming) (*preparedStartResources, error) {
 	required, err := requiredStartResources(runtimeName, h.config.DisableCgroup)
 	if err != nil {
 		return nil, err
@@ -40,6 +41,17 @@ func (h *sandboxService) prepareStartResources(runtimeName, sandboxID string) (*
 		sandboxID,
 		required,
 		func(name string) (string, *networkmanager.NetResource, error) {
+			if timing != nil {
+				start := time.Now()
+				defer func() {
+					switch name {
+					case config.ResourceNameInterface:
+						timing.network = time.Since(start)
+					case config.ResourceNameCgroup:
+						timing.cgroup = time.Since(start)
+					}
+				}()
+			}
 			return h.allocateStartResource(runtimeName, sandboxID, name)
 		},
 		h.releaseStartResources,
