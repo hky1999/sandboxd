@@ -846,3 +846,28 @@ func deviceCIDR(ip string, ones int) *net.IPNet {
 		Mask: net.CIDRMask(ones, 32),
 	}
 }
+
+func TestAllocateWithTimingRetainsLeaseBarrier(t *testing.T) {
+	f := newTapRecoveryFixture(t, convergedTap(t, 13))
+	db := &flakyRawStore{MockStore: store.NewMockStore(), rawErr: errors.New("offline")}
+	f.manager.db = db
+	f.manager.interfaces.Push(activeLeaseWithIfindex(t, 7))
+
+	var timing AllocationTiming
+	lease, err := f.manager.AllocateWithTiming(&timing)
+	require.ErrorContains(t, err, "offline")
+	assert.Empty(t, lease)
+	assert.True(t, timing.Hit)
+
+	db.rawErr = nil
+	timing.StoreWait = -1
+	lease, err = f.manager.AllocateWithTiming(&timing)
+	require.NoError(t, err)
+	require.True(t, timing.Hit)
+	assert.GreaterOrEqual(t, timing.StoreWait, time.Duration(0))
+	stored, err := db.LoadRaw(config.BridgeIpBucket)
+	require.NoError(t, err)
+	var state storedInterfaceIDs
+	require.NoError(t, json.Unmarshal(stored, &state))
+	assert.Equal(t, []string{lease}, state.Items)
+}

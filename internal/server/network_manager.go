@@ -17,6 +17,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +80,13 @@ func (m *networkManager) Prepare(runtimeName, sandboxID string) (*preparedNetwor
 	var err error
 	if runtimeName == config.RuntimeNameRunc {
 		resource, err = m.iface.AllocateEphemeral(sandboxID)
+	} else if os.Getenv("SANDBOXD_TRACE_RESTORE") == "1" {
+		var t networkmanager.AllocationTiming
+		resource, err = m.iface.AllocateWithTiming(&t)
+		if err == nil {
+			logrus.Infof("tap_us id=%s hit=%t acquire=%d activate=%d wait=%d encode=%d persist=%d", sandboxID, t.Hit,
+				t.Acquire.Microseconds(), t.Activate.Microseconds(), t.StoreWait.Microseconds(), t.Encode.Microseconds(), t.Persist.Microseconds())
+		}
 	} else {
 		resource, err = m.iface.Allocate()
 	}

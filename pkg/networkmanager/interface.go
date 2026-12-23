@@ -455,6 +455,23 @@ func (m *InterfaceManager) cacheNum() int {
 // The lease is made durable in the active set before it is returned, matching
 // the write-before-handoff boundary AllocateEphemeral already uses.
 func (m *InterfaceManager) Allocate() (string, error) {
+	return m.AllocateWithTiming(nil)
+}
+
+// AllocationTiming reports non-overlapping intervals on a pooled allocation.
+// Acquire includes waiting for a device on a cache miss. Persist includes
+// contention inside StoreRaw, including any shared database writer.
+type AllocationTiming struct {
+	Acquire, Activate, StoreWait, Encode, Persist time.Duration
+	Hit                                           bool
+	last                                          time.Time
+}
+
+// AllocateWithTiming is Allocate with optional caller-owned timings.
+func (m *InterfaceManager) AllocateWithTiming(t *AllocationTiming) (string, error) {
+	if t != nil {
+		*t = AllocationTiming{last: time.Now()}
+	}
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	if m.closed {
@@ -462,7 +479,10 @@ func (m *InterfaceManager) Allocate() (string, error) {
 	}
 
 	if netResourceStr := m.interfaces.Pop(); netResourceStr != "" {
-		return m.markUsingPooled(netResourceStr)
+		if t != nil {
+			t.Hit = true
+		}
+		return m.markUsingPooled(netResourceStr, t)
 	}
 
 	m.mu.Lock()
@@ -480,7 +500,7 @@ func (m *InterfaceManager) Allocate() (string, error) {
 		// total was already decremented by the maintenance goroutine.
 		return "", res.err
 	}
-	return m.markUsingPooled(res.id)
+	return m.markUsingPooled(res.id, t)
 }
 
 // markUsingPooled marks a popped or freshly created TAP as leased and persists
@@ -495,12 +515,22 @@ func (m *InterfaceManager) Allocate() (string, error) {
 // pending storeMark is deliberately left set on success: keepStoring may then
 // re-store the same set once, which is harmless, while clearing it could drop
 // a concurrent Recycle's removal from the next flush.
-func (m *InterfaceManager) markUsingPooled(netResourceStr string) (string, error) {
+func (m *InterfaceManager) markUsingPooled(netResourceStr string, t *AllocationTiming) (string, error) {
+	if t != nil {
+		now := time.Now()
+		t.Acquire = now.Sub(t.last)
+		t.last = now
+	}
 	marked, err := m.markUsing(netResourceStr)
+	if t != nil {
+		now := time.Now()
+		t.Activate = now.Sub(t.last)
+		t.last = now
+	}
 	if err != nil {
 		return "", err
 	}
-	if err := m.store(); err != nil {
+	if err := m.storeTimed(t); err != nil {
 		return "", errors.Join(err, m.rollbackPooledHandout(marked))
 	}
 	return marked, nil
@@ -811,12 +841,19 @@ func (m *InterfaceManager) keepStoring() {
 }
 
 func (m *InterfaceManager) store() error {
+	return m.storeTimed(nil)
+}
+
+func (m *InterfaceManager) storeTimed(t *AllocationTiming) error {
 	if m.db == nil {
 		return nil
 	}
 	m.storeMu.Lock()
 	defer m.storeMu.Unlock()
 	start := time.Now()
+	if t != nil {
+		t.StoreWait = start.Sub(t.last)
+	}
 	defer func() {
 		logrus.Debugf("store network interface %v using id cost: %v ms", m.usingInterfaces.Count(), time.Since(start).Milliseconds())
 	}()
@@ -829,7 +866,15 @@ func (m *InterfaceManager) store() error {
 	if err != nil {
 		return fmt.Errorf("encode network interface using id: %w", err)
 	}
-	if err := m.db.StoreRaw(config.BridgeIpBucket, dataToStore); err != nil {
+	if t != nil {
+		t.last = time.Now()
+		t.Encode = t.last.Sub(start)
+	}
+	err = m.db.StoreRaw(config.BridgeIpBucket, dataToStore)
+	if t != nil {
+		t.Persist = time.Since(t.last)
+	}
+	if err != nil {
 		return fmt.Errorf("store network interface using id: %w", err)
 	}
 	return nil
