@@ -29,13 +29,19 @@ import (
 var sealedBridge string
 
 func validateSealedConfig(c config.FirecrackerConfig, runtimeName string) error {
-	if c.SealedCheckpointHelper == "" && c.SealedCheckpointScratch == "" && c.SealedCheckpointReadonlyScratch == "" {
+	if c.SealedCheckpointHelper == "" && c.SealedCheckpointScratch == "" && c.SealedCheckpointReadonlyScratch == "" && c.CheckpointRWRoot == "" && c.CheckpointRORoot == "" {
 		return nil
 	}
 	if runtimeName != config.RuntimeNameFirecracker || c.WritableIOEngine != "Async" || c.WritableCacheType != "Writeback" || c.CheckpointMode != firecrackerCheckpointModeIncremental {
 		return errors.New("sealed checkpoints require hardware Firecracker, Async, Writeback and incremental checkpoint mode")
 	}
 	paths := []string{c.SealedCheckpointHelper, c.SealedCheckpointScratch}
+	if c.CheckpointRWRoot != "" || c.CheckpointRORoot != "" {
+		if c.SealedCheckpointReadonlyScratch != "" {
+			return errors.New("retained checkpoint roots cannot use private read-only pins")
+		}
+		paths = append(paths, c.CheckpointRWRoot, c.CheckpointRORoot)
+	}
 	if c.SealedCheckpointReadonlyScratch != "" {
 		paths = append(paths, c.SealedCheckpointReadonlyScratch)
 	}
@@ -115,6 +121,13 @@ func verifySealedFileMapping(pid int, st *unix.Stat_t, perms, purpose string) er
 	return fmt.Errorf("restored VMM has not mapped the expected sealed %s", purpose)
 }
 
+func (h *Handler) sealedOwnerRoot() string {
+	if h.views != nil {
+		return h.sealedScratch + "\x00" + h.views.scope
+	}
+	return h.sealedScratch
+}
+
 func (h *Handler) sealedPrivateDir(storage string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(storage, "sealed-owner"))
 	if err != nil {
@@ -123,10 +136,10 @@ func (h *Handler) sealedPrivateDir(storage string) (string, error) {
 	// Never take a removal path from a caller-owned checkpoint or from VM state.
 	root, token, ok := strings.Cut(string(data), "\n")
 	b, err := hex.DecodeString(token)
-	if !ok || root != h.sealedScratch || root == "" || err != nil || len(b) != 16 {
+	if !ok || root != h.sealedOwnerRoot() || h.sealedScratch == "" || err != nil || len(b) != 16 {
 		return "", errors.New("invalid sealed owner or changed shared scratch root")
 	}
-	return filepath.Join(root, "vm-"+token), nil
+	return filepath.Join(h.sealedScratch, "vm-"+token), nil
 }
 
 func (h *Handler) cleanSealedScratch(storage string) error {
@@ -135,6 +148,13 @@ func (h *Handler) cleanSealedScratch(storage string) error {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	// A fresh boot or retained restore does not allocate shared scratch.
+	// RemoveAll may issue an unlink even when the path does not exist.
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	return os.RemoveAll(dir)
@@ -152,14 +172,20 @@ func (h *Handler) sealedBridgeCall(ctx context.Context, action, storage, dir str
 	if err != nil {
 		return "", err
 	}
-	root, err := filepath.EvalSymlinks(h.sealedScratch)
-	if err != nil {
-		return "", err
+	var rw, ro, scope string
+	root := h.sealedScratch
+	if h.views != nil {
+		rw, ro, scope = h.views.rw, h.views.ro, h.views.scope
+	} else {
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return "", err
+		}
 	}
 	if path == root || strings.HasPrefix(path, root+"/") || strings.HasPrefix(root, path+"/") {
 		return "", errors.New("checkpoint directory overlaps private sealed storage")
 	}
-	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", sealedBridge, h.sealedHelper, action, filepath.Join(storage, "sealed"), scratch, path)
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", sealedBridge, h.sealedHelper, action, filepath.Join(storage, "sealed"), scratch, path, rw, ro, scope)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -180,7 +206,7 @@ func (h *Handler) reserveSealedStorage(storage string) error {
 	if _, err := rand.Read(token[:]); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(storage, "sealed-owner"), []byte(h.sealedScratch+"\n"+hex.EncodeToString(token[:])), 0600)
+	return os.WriteFile(filepath.Join(storage, "sealed-owner"), []byte(h.sealedOwnerRoot()+"\n"+hex.EncodeToString(token[:])), 0600)
 }
 
 // The freshly formatted ext4 image is the immutable lower. Guest writes
@@ -222,6 +248,12 @@ func (h *Handler) instantiateSealed(ctx context.Context, a *firecrackerCheckpoin
 }
 
 func (h *Handler) linkSealedFiles(files firecrackerCheckpointFiles, storage, stateDir string) (firecrackerCheckpointFiles, error) {
+	if h.views != nil {
+		// The execution's reference protects the original read-only paths.
+		overlay, err := linkSealedLayers(storage, stateDir)
+		files.Overlay = overlay
+		return files, err
+	}
 	private, err := h.sealedPrivateDir(storage)
 	if err != nil {
 		return files, err
@@ -307,6 +339,14 @@ func (api *firecrackerAPI) createSealedSnapshot(ctx context.Context, local strin
 }
 
 func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.CheckpointConfig, instance *firecrackerInstance, state firecrackerPersistedState, api *firecrackerAPI) (retErr error) {
+	if h.views != nil {
+		if err := requireSealedRetention(ctx); err != nil {
+			return err
+		}
+		if err := h.ValidateCheckpointOutput(c.Directory); err != nil {
+			return err
+		}
+	}
 	if err := checkFirecrackerCheckpointDirVacant(c.Directory); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side adapter to the matching Firecracker sealed-block coordinator."""
 import fcntl
+import hashlib
 import json
 import mmap
 import os
@@ -13,8 +14,39 @@ import uuid
 
 cp = SimpleNamespace(**{k: v for k, v in runpy.run_path(sys.argv[1]).items() if not k.startswith("__")})
 action, work, scratch, directory = sys.argv[2], *map(Path, sys.argv[3:6])
+rw, ro, scope = sys.argv[6:9]
 disk = "overlay.ext4"
 seed = work.parent / "boot.ext4"
+
+
+def identity(path):
+    # The two clients expose the same remote inode numbers, but different
+    # device IDs. Never scan the disk or RAM just to bind the two views.
+    if path.resolve(strict=True) != path:
+        raise ValueError("non-canonical retained checkpoint")
+    files = {}
+    dev = path.stat().st_dev
+    for name in (disk, "memory", "vmstate", "manifest.json"):
+        member = path / name
+        size = cp.member_size(member)
+        st = member.lstat()
+        if st.st_dev != dev or not st.st_ino:
+            raise ValueError("unexpected checkpoint component mount")
+        files[name] = [st.st_ino, size]
+    if files["manifest.json"][1] > 1 << 20:
+        raise ValueError("oversized checkpoint manifest")
+    digest = hashlib.sha256((path / "manifest.json").read_bytes()).hexdigest()
+    return [scope, path.name, files, digest]
+
+
+def publishing_parent(state):
+    read = Path(state["parent"])
+    if not scope or read.parent != Path(ro) / "artifacts" or str(uuid.UUID(read.name)) != read.name:
+        raise ValueError("invalid retained checkpoint slot")
+    copy = Path(rw) / "artifacts" / read.name
+    if identity(copy) != state["source"]:
+        raise ValueError("retained checkpoint copy source changed")
+    return str(copy)
 
 
 def bootstrap(memory):
@@ -49,6 +81,11 @@ def finish(words, state):
         scratch.mkdir(mode=0o700, exist_ok=True)
         if not Path(pending["target"]).exists():
             bootstrap(work / "capture-1" / "memory")
+    elif g == 1 and "source" in state:
+        # Only publication uses the writer view. The VMM's lower symlink
+        # and private memory mapping keep referring to the retained reader.
+        state["parent"] = publishing_parent(state)
+        scratch.mkdir(mode=0o700, exist_ok=True)
     cp.finish(work, words, state)
 
 
@@ -63,6 +100,10 @@ if action == "boot":
         raise ValueError("unaligned boot disk")
     work.mkdir(mode=0o700)
     cp.init_workspace(work, seed, scratch / "boot", size)
+elif action == "init" and scope:
+    source = identity(directory)
+    cp.init(work, directory / disk, directory)
+    cp.save_state(work, {"parent": str(directory), "generation": 0, "source": source})
 elif action == "init":
     scratch.mkdir(mode=0o700)
     base = scratch / "base"
@@ -83,6 +124,8 @@ elif action == "prepare":
             finish(words, state)
             state = json.loads((work / "state.json").read_text())
         g = state["generation"] + 1
+        if g == 1 and "source" in state:
+            publishing_parent(state)  # reject a mismatch before the VM pauses
         if (
             g >= cp.SYNC_FAILED
             or (words.get(0), words.get(4), words.get(8), words.get(12)) != (g, g - 1, 0, 1)

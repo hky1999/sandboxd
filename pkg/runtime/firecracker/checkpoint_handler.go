@@ -888,6 +888,14 @@ func (handler *Handler) Restore(
 	ctx context.Context,
 	startConfig runtimecore.StartConfig,
 ) (retErr error) {
+	if handler.views != nil {
+		if err := requireSealedRetention(ctx); err != nil {
+			return err
+		}
+		if _, err := sealedArtifact(handler.views.ro, startConfig.CheckpointDir); err != nil {
+			return err
+		}
+	}
 	unlock, err := handler.recovery.Acquire(ctx, startConfig.ID)
 	if err != nil {
 		return err
@@ -1038,6 +1046,9 @@ func (handler *Handler) Restore(
 	// it privately. The writable layer is always sandbox-owned.
 	tPrepared := time.Now()
 	sealed := handler.sealedHelper != "" && artifact.Layout == firecrackerCheckpointLayoutV2Directory && !checkpointHasVirtioFS
+	if handler.views != nil && !sealed {
+		return errors.New("retained Firecracker checkpoints require a sealed v2 drive")
+	}
 	var checkpointFiles firecrackerCheckpointFiles
 	var readonlyMemory *os.File
 	var memorySize int64
@@ -1064,6 +1075,13 @@ func (handler *Handler) Restore(
 			defer source.Close()
 		}
 		checkpointFiles, memorySize, err = handler.instantiateSealed(ctx, artifact, storageDir, stateDir, diskLimit)
+		if err == nil && handler.views != nil {
+			readonlyMemory, err = openSealedSource(checkpointFiles.Memory)
+			if err != nil {
+				return err
+			}
+			defer readonlyMemory.Close()
+		}
 		if err == nil && source != nil {
 			private, err := handler.sealedPrivateDir(storageDir)
 			if err != nil {

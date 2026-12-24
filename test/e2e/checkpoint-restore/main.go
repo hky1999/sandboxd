@@ -27,6 +27,7 @@ import (
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -48,6 +49,7 @@ type options struct {
 	compress                 bool
 	leaveRunning             bool
 	snapshotType             string
+	retainInputs             bool
 	workloadCmd              string
 	mounts                   stringList
 }
@@ -89,6 +91,8 @@ func main() {
 	flag.BoolVar(&value.leaveRunning, "leave-running", true, "leave source running")
 	flag.StringVar(&value.snapshotType, "snapshot-type", "",
 		"checkpoint flavor: empty (auto), Full, Incremental, or SoftDirty")
+	flag.BoolVar(&value.retainInputs, "retain-inputs", false,
+		"test owner keeps immutable inputs alive until every consumer exits")
 	flag.StringVar(&value.workloadCmd, "workload-cmd", "",
 		"override the built-in start workload command (template warmup hooks)")
 	flag.Var(&value.mounts, "mount",
@@ -107,6 +111,9 @@ func run(value options) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), value.timeout)
 	defer cancel()
+	if value.retainInputs && (value.action == "restore" || value.action == "checkpoint") {
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+	}
 	connection, err := grpc.DialContext(
 		ctx,
 		"passthrough:///sandboxd",

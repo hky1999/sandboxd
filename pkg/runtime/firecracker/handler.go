@@ -228,6 +228,7 @@ type Handler struct {
 	sealedHelper          string
 	sealedScratch         string
 	sealedReadonlyScratch string
+	views                 *sealedViews
 	writableIOEngine      string
 	writableCacheType     string
 	binary                string
@@ -396,6 +397,10 @@ func NewHandlerForRuntime(
 	if err := validateSealedConfig(firecrackerConfig, runtimeName); err != nil {
 		return nil, err
 	}
+	views, err := newSealedViews(firecrackerConfig)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateFirecrackerWritablePolicy(firecrackerConfig); err != nil {
 		return nil, err
 	}
@@ -456,6 +461,7 @@ func NewHandlerForRuntime(
 		sealedHelper:           firecrackerConfig.SealedCheckpointHelper,
 		sealedScratch:          firecrackerConfig.SealedCheckpointScratch,
 		sealedReadonlyScratch:  firecrackerConfig.SealedCheckpointReadonlyScratch,
+		views:                  views,
 		writableIOEngine:       firecrackerConfig.WritableIOEngine,
 		writableCacheType:      firecrackerConfig.WritableCacheType,
 		kernelPath:             firecrackerConfig.KernelImagePath,
@@ -745,6 +751,9 @@ func (handler *Handler) Start(
 		return fmt.Errorf("create Firecracker state directory: %w", err)
 	}
 	sealed := handler.sealedHelper != "" && len(plan.virtioFSExports) == 0
+	if handler.views != nil && !sealed {
+		return errors.New("retained Firecracker checkpoints require a sealed drive without virtio-fs")
+	}
 	if sealed {
 		if err := handler.bootSealed(ctx, storageDir, stateDir); err != nil {
 			return fmt.Errorf("initialize sealed Firecracker drive: %w", err)

@@ -287,6 +287,10 @@ type FirecrackerConfig struct {
 	SealedCheckpointScratch string `toml:"sealed_checkpoint_scratch" json:"sealedCheckpointScratch"`
 	// SealedCheckpointReadonlyScratch is the same scratch directory on a read-only mount.
 	SealedCheckpointReadonlyScratch string `toml:"sealed_checkpoint_readonly_scratch" json:"sealedCheckpointReadonlyScratch"`
+	// Paired immutable artifact roots require execution-scoped retention.
+	// Leave both empty for standalone checkpoints with private pins.
+	CheckpointRWRoot string `toml:"checkpoint_rw_root" json:"checkpointRWRoot"`
+	CheckpointRORoot string `toml:"checkpoint_ro_root" json:"checkpointRORoot"`
 
 	// WritableIOEngine selects Sync, Async, SyncDirect, or AsyncDirect for
 	// the private ext4 disk. Direct engines require a compatible VMM.

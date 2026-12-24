@@ -92,7 +92,7 @@ func openSealedMemoryView(source *os.File, rwPrivate string, roRoot *os.File, si
 
 // A native read-only JuiceFS client may advertise rw to the kernel while
 // rejecting write opens with EROFS in its own metadata layer. Probe only
-// the freshly pinned immutable file. Never create, truncate or write data.
+// an existing immutable file. Never create, truncate or write data.
 func verifySealedReadOnlyAccess(root, view *os.File) error {
 	var fs unix.Statfs_t
 	if err := unix.Fstatfs(int(view.Fd()), &fs); err != nil {
@@ -111,7 +111,7 @@ func verifySealedReadOnlyAccess(root, view *os.File) error {
 	})
 	if err == nil {
 		unix.Close(fd)
-		return errors.New("sealed RAM pin is writable through the configured read-only client")
+		return errors.New("checkpoint file is writable through the configured read-only client")
 	}
 	return sealedWriteProbeError(err)
 }

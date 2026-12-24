@@ -145,6 +145,11 @@ func (h *sandboxService) checkpoint(
 			sandbox.Metadata.RuntimeHandler,
 		)
 	}
+	if validator, ok := handler.(interface{ ValidateCheckpointOutput(string) error }); ok {
+		if err := validator.ValidateCheckpointOutput(request.CheckpointDir); err != nil {
+			return nil, errord.ToGRPCf(errord.ErrInvalidArgument, "checkpoint output: %v", err)
+		}
+	}
 	reservedDirectory := ""
 	if sandbox.Metadata.RuntimeHandler == config.RuntimeNameRunsc {
 		reservedDirectory = request.CheckpointDir

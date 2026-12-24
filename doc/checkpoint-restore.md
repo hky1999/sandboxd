@@ -660,7 +660,9 @@ sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
 
 Install the matched VMM, its trusted coordinator, Python 3.10+ and libatomic on the host. The scratch directory must already exist, be mode 0700, and be reserved for sandboxd. Use the same writable JuiceFS mount for scratch, source and output directories; keep public checkpoint directories outside scratch. Keep live filestore storage on reflink-enabled local XFS. For an existing deployment, stage and qualify the matching release bundle first. The runtime checks the control-file mapping while the restored VM is paused so an older VMM cannot silently boot with an empty local disk.
 
-To isolate RAM reads from the writable publisher, run two JuiceFS clients for the same volume in the daemon and VMM mount namespace. For example, mount the publisher at `/juicefs`, then mount the independent reader and configure the two views of the existing private directory:
+#### Standalone retention
+
+Without an external owner, sandboxd pins the three source components in a private directory. This creates shared directory entries on restore. To isolate RAM reads from the writable publisher, run two JuiceFS clients for the same volume in the daemon and VMM mount namespace. For example, mount the publisher at `/juicefs`, then mount the independent reader and configure the two views of the existing private directory.
 
 ```sh
 juicefs mount --read-only -d "$JFS_META_URL" /juicefs-ro
@@ -675,13 +677,29 @@ sealed_checkpoint_readonly_scratch = "/juicefs-ro/private/sandboxd-publisher"
 
 The clients must expose the same remote inode numbers on different filesystem devices. A read-only bind of the publisher is rejected because its client can still compact data on reads. Some JuiceFS versions report a writable kernel mount with `--read-only`. In this case sandboxd checks that the client rejects a write-only open of the existing private RAM pin with `EROFS`; the check does not create, truncate, or write the file. Keep both mounts stable while restored sandboxes are live. Only sealed v2 RAM restoration uses the reader. The VMM loads vmstate from its private writable pin, so removing the public name after pinning leaves the restore input available. Publication, later checkpoints, the disk lower and cleanup use the writable mount. Omitting the option preserves single-mount behavior.
 
-For a frequently restored generation, operators can compact its published memory file on a separate writable maintenance client with `juicefs compact --threads 1 /juicefs-maint/public/G1/memory`. Set any `--upload-limit` and `--download-limit` on that maintenance client and schedule compaction outside latency-sensitive captures and restores.
+#### Execution references on distributed storage
+
+For a trusted owner such as AgentDX, use two independently mounted clients with the following settings in the same Firecracker section. Omit `sealed_checkpoint_readonly_scratch`. Initialize the store and its `store-scope` UUID before starting sandboxd. Use the same namespace on both mounts. The publisher scratch directory must be outside the artifact store, on the same writable client.
+
+```toml
+sealed_checkpoint_scratch = "/juicefs/private/sandboxd-publisher"
+checkpoint_rw_root = "/juicefs/checkpoints"
+checkpoint_ro_root = "/juicefs-ro/checkpoints"
+```
+
+The owner reserves a unique `artifacts/<UUID>` directory for each capture. It must durably retain the restore input **before** sending Start and keep that reference until execution cleanup is confirmed, including after timeouts, disconnection and restarts. The owner sends `x-checkpoint-retention: execution-v1` on restore and checkpoint. The header declares this lifetime contract and grants no access by itself. Never unlink a live input or reuse its UUID. Withdrawing a public name is safe if the underlying directory remains protected. Keep the mounts stable. This profile requires v2 disk checkpoints without virtio-fs.
+
+Restore reads metadata, VM state, the original disk and RAM through the read-only client. No shared pin or workspace is created. Private disk writes and captured dirty ranges stay on local XFS. When publishing the first child, sandboxd verifies the store identity, slot, manifest digest, remote inode numbers and sizes before using the writer-side copy source. Later captures use private publication parents on the writer. The running VM keeps its original read-only input. Deleting an instance with published generations cleans up its publisher scratch separately from public artifact GC.
+
+The isolated test owner in `test/e2e/firecracker-sealed-retained.sh` exercises this contract. Set `SOCKET`, `EROFS_ROOTFS`, `CHECKPOINT_ROOT` (the writable store prefix) and `SEALED_SCRATCH` (an empty dedicated scratch directory). To record client counters also set `PUBLISH_MOUNT`, `READ_MOUNT` and an existing local `STATS_DIR`. Never run the test owner against a live catalog.
+
+#### Capture and recovery
 
 Use the ordinary Restore and Checkpoint RPCs with an empty snapshot type. A new VM uses its freshly formatted ext4 disk as an immutable local lower. The first checkpoint takes a Full RAM snapshot and includes the allocated sectors of that disk plus all writes since boot. Later checkpoints use KVM Diff and the disk writes since the last cut. A restored VM starts with Diff immediately. No restore or caller-supplied parent is needed between saves.
 
 With leave-running set, the handler drains the device and saves RAM and vmstate locally while paused, switches to the next writable layer, resumes and releases the guest checkpoint handoff, then merges local ranges and publishes in parallel. The RPC waits for the complete disk, RAM, vmstate and v2 manifest. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
 
-Sandboxd pins the baseline in a per-attempt private shared directory, keeps the previous generation available for replay, and creates separate exported inodes with same-mount copy_file_range. Removing a public output does not detach B's publishing parent. The VMM has read-only access to the lower file. Local XFS holds the active uppers, cumulative merge slots and captured RAM diff. Deleting the sandbox reclaims the private workspace and shared scratch; public checkpoint directories are caller-owned. Keep the configured scratch root stable while sandboxes exist.
+Sandboxd keeps private publication generations for replay and creates separate exported inodes with same-mount copy_file_range. Removing a public output does not detach the publishing parent. The VMM has read-only access to the lower file. Local XFS holds the active uppers, cumulative merge slots and captured RAM diff. Deleting the sandbox reclaims the private workspace and shared scratch. Public checkpoint directories are caller-owned. Keep the configured scratch root stable while sandboxes exist.
 
 Checkpoint operations are serialized per sandbox. If publication fails after the disk cut, a subsequent RPC first finishes the previous pending merge/publication against the private parent, then captures current state to its own destination. A failure with uncertain RAM capture before the cut fences subsequent captures on that VM; restore a committed generation in a fresh sandbox. Host-loss recovery of uncommitted local generations and garbage collection of abandoned node-owned scratch after host loss require orchestration. Managed image collection leases retain their separate same-filesystem requirements.
 
