@@ -744,6 +744,12 @@ func (handler *Handler) Start(
 	if err := os.Mkdir(stateDir, 0700); err != nil {
 		return fmt.Errorf("create Firecracker state directory: %w", err)
 	}
+	sealed := handler.sealedHelper != "" && len(plan.virtioFSExports) == 0
+	if sealed {
+		if err := handler.bootSealed(ctx, storageDir, stateDir); err != nil {
+			return fmt.Errorf("initialize sealed Firecracker drive: %w", err)
+		}
+	}
 	overlayLink := filepath.Join(stateDir, firecrackerCheckpointOverlayName)
 	if err := os.Symlink(overlayPath, overlayLink); err != nil {
 		return fmt.Errorf(
@@ -851,7 +857,7 @@ func (handler *Handler) Start(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
-	command.Env = sealedVMMEnv(false)
+	command.Env = sealedVMMEnv(sealed)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -867,6 +873,7 @@ func (handler *Handler) Start(
 			APIPath:     apiPath,
 			VsockPath:   vsockPath,
 			OverlayPath: overlayPath,
+			Sealed:      sealed,
 			VirtioFS:    virtioFSState,
 			CreatedAt:   time.Now().Format(time.RFC3339Nano),
 		},
@@ -948,6 +955,11 @@ func (handler *Handler) Start(
 		return err
 	}
 	tConfigured := time.Now()
+	if sealed {
+		if err := verifySealedMapping(command.Process.Pid, filepath.Join(storageDir, "sealed", "epochs")); err != nil {
+			return err
+		}
+	}
 	if err := waitForFirecrackerAgent(bootCtx, vsockPath); err != nil {
 		// On a boot failure, preserve the guest serial console and
 		// per-phase timing so the failure can be diagnosed from the

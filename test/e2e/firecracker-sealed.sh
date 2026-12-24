@@ -37,10 +37,23 @@ secret=$(probe "$id-a")
 test -n "$secret"
 guest "$id-a" /bin/sh -ec 'echo base > /var/value; sync'
 capture "$id-a" G0 true
+test "$(jq -r .snapshot_type "$root/G0/manifest.json")" = Full
+# The freshly booted VM must not need a restore to start tracking writes.
+for gen in 1 2; do
+    guest "$id-a" /bin/sh -ec "echo fresh$gen > /var/value; sync"
+    live=true
+    if [ "$gen" = 2 ]; then live=false; fi
+    capture "$id-a" "A$gen" "$live"
+    test "$(jq -r .snapshot_type "$root/A$gen/manifest.json")" = Diff
+done
+rm -rf -- "$root/A1"
 restore G0 "$id-b"
 test "$(probe "$id-b")" = "$secret"
 test "$(guest "$id-b" /bin/cat /var/value)" = base
 rm -rf -- "$root/G0"
+restore A2 "$id-fresh"
+test "$(probe "$id-fresh")" = "$secret"
+test "$(guest "$id-fresh" /bin/cat /var/value)" = fresh2
 if [ -n "${SEALED_FAIL_MERGE_MARKER:-}" ]; then
     # The test-only wrapper around the runtime helper consumes this marker.
     touch "$SEALED_FAIL_MERGE_MARKER"
@@ -61,4 +74,4 @@ for gen in 4 2 1; do
     test "$(guest "$id-c$gen" /bin/cat /var/value)" = "$gen"
     test "$(probe "$id-c$gen")" = "$secret"
 done
-echo "PASS: four sealed generations, live and stopping captures, three independent restores, file contents and process memory"
+echo "PASS: fresh Full/Diff/Diff, restored incremental captures, stopping snapshots, independent file contents and process memory"

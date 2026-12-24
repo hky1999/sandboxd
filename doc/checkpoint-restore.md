@@ -647,7 +647,7 @@ Runtime snapshots preserve process credentials during checkpoint and restore. `S
 
 ### Firecracker sealed writable disks (experimental)
 
-The matching [Firecracker sealed virtio-blk runtime](https://github.com/akernel-dev/firecracker/pull/11) can restore a conventional v2 snapshot lazily, direct disk writes into local XFS, and publish complete generations to JuiceFS after resume. A starts normally and creates a v2 G0 with its overlay drive configured as Async. A restored B or C enables the new backend. Legacy archives and virtio-fs restores keep their existing paths.
+The matching [Firecracker sealed virtio-blk runtime](https://github.com/akernel-dev/firecracker/pull/11) tracks writes from boot or a lazy v2 restore. The following opt-in settings require hardware KVM. Legacy archives and virtio-fs workloads keep their existing paths.
 
 ```toml
 [plugin.runtime.firecracker]
@@ -677,7 +677,9 @@ The clients must expose the same remote inode numbers on different filesystem de
 
 For a frequently restored generation, operators can compact its published memory file on a separate writable maintenance client with `juicefs compact --threads 1 /juicefs-maint/public/G1/memory`. Set any `--upload-limit` and `--download-limit` on that maintenance client and schedule compaction outside latency-sensitive captures and restores.
 
-Use the ordinary Restore and Checkpoint RPCs. Leave the snapshot type empty to select KVM Diff on a sealed drive. With leave-running set, the handler drains the device and saves RAM diff and vmstate locally while paused, cuts to a prepared upper, resumes and releases the guest checkpoint handoff, then runs the reference worker to merge local ranges and publish in parallel. The RPC waits until the complete disk, RAM and vmstate are exported and the v2 manifest has been written. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
+Use the ordinary Restore and Checkpoint RPCs with an empty snapshot type. A new VM uses its freshly formatted ext4 disk as an immutable local lower. The first checkpoint takes a Full RAM snapshot and includes the allocated sectors of that disk plus all writes since boot. Later checkpoints use KVM Diff and the disk writes since the last cut. A restored VM starts with Diff immediately. No restore or caller-supplied parent is needed between saves.
+
+With leave-running set, the handler drains the device and saves RAM and vmstate locally while paused, switches to the next writable layer, resumes and releases the guest checkpoint handoff, then merges local ranges and publishes in parallel. The RPC waits for the complete disk, RAM, vmstate and v2 manifest. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
 
 Sandboxd pins the baseline in a per-attempt private shared directory, keeps the previous generation available for replay, and creates separate exported inodes with same-mount copy_file_range. Removing a public output does not detach B's publishing parent. The VMM has read-only access to the lower file. Local XFS holds the active uppers, cumulative merge slots and captured RAM diff. Deleting the sandbox reclaims the private workspace and shared scratch; public checkpoint directories are caller-owned. Keep the configured scratch root stable while sandboxes exist.
 

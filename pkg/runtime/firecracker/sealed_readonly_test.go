@@ -91,11 +91,7 @@ func TestSealedReadonlyScratchRequiresIndependentClient(t *testing.T) {
 }
 
 func TestVerifySealedRAMMappingBeforeResume(t *testing.T) {
-	first := filepath.Join(t.TempDir(), "memory")
-	file, err := os.Create(first)
-	require.NoError(t, err)
-	defer file.Close()
-	require.NoError(t, file.Truncate(4096))
+	file := sealedMappingFixture(t)
 	var expected unix.Stat_t
 	require.NoError(t, unix.Fstat(int(file.Fd()), &expected))
 	require.Error(t, verifySealedFileMapping(os.Getpid(), &expected, "rw-p", "RAM"))

@@ -3,19 +3,34 @@
 package firecracker
 
 import (
-	"golang.org/x/sys/unix"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
-func TestSealedCaptureRequiresVMMMappingAndHealthyGeneration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "epochs")
-	if err := os.WriteFile(path, make([]byte, 4096), 0600); err != nil {
+// Overlayfs may report its own st_dev while /proc/maps reports the backing
+// device. Use a real single-device mapping even in containerized test runs.
+func sealedMappingFixture(t *testing.T) *os.File {
+	t.Helper()
+	fd, err := unix.MemfdCreate("sealed-mapping", unix.MFD_CLOEXEC)
+	if err != nil {
 		t.Fatal(err)
 	}
+	f := os.NewFile(uintptr(fd), fmt.Sprintf("/proc/self/fd/%d", fd))
+	t.Cleanup(func() { f.Close() })
+	if err := f.Truncate(4096); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestSealedCaptureRequiresVMMMappingAndHealthyGeneration(t *testing.T) {
+	path := sealedMappingFixture(t).Name()
 	// File existence is insufficient if the installed VMM ignored the feature.
 	if verifySealedMapping(os.Getpid(), path) == nil {
 		t.Fatal("accepted unmapped table")
@@ -29,6 +44,10 @@ func TestSealedCaptureRequiresVMMMappingAndHealthyGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	header[0] = 1
+	if cutSealed(header, 1) == nil {
+		t.Fatal("cut without a claimed drive and matching writer")
+	}
+	header[12], header[16], header[20], header[24] = 1, 1, 1, 1
 	if err := cutSealed(header, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +55,7 @@ func TestSealedCaptureRequiresVMMMappingAndHealthyGeneration(t *testing.T) {
 		t.Fatal("cut a stale or unmerged generation")
 	}
 	header[4] = 1
+	header[16], header[20], header[24] = 2, 2, 2
 	header[8] = 1
 	if cutSealed(header, 2) == nil || header[0] != 2 {
 		t.Fatal("cut a failed device")

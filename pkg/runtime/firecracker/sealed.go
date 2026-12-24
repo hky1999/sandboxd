@@ -168,15 +168,36 @@ func (h *Handler) sealedBridgeCall(ctx context.Context, action, storage, dir str
 	return strings.TrimSpace(string(out)), nil
 }
 
-func (h *Handler) instantiateSealed(ctx context.Context, a *firecrackerCheckpointArtifact, storage, stateDir string, diskLimit uint64) (firecrackerCheckpointFiles, int64, error) {
-	files := a.Files
+func (h *Handler) reserveSealedStorage(storage string) error {
 	var fs unix.Statfs_t
 	if err := unix.Statfs(storage, &fs); err != nil {
-		return files, 0, err
+		return err
 	}
 	if fs.Type != unix.XFS_SUPER_MAGIC {
-		return files, 0, errors.New("sealed live storage requires node-local XFS")
+		return errors.New("sealed live storage requires node-local XFS")
 	}
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(storage, "sealed-owner"), []byte(h.sealedScratch+"\n"+hex.EncodeToString(token[:])), 0600)
+}
+
+// The freshly formatted ext4 image is the immutable lower. Guest writes
+// must enter the first upper from the first instruction of the boot.
+func (h *Handler) bootSealed(ctx context.Context, storage, stateDir string) error {
+	if err := h.reserveSealedStorage(storage); err != nil {
+		return err
+	}
+	if _, err := h.sealedBridgeCall(ctx, "boot", storage, storage); err != nil {
+		return err
+	}
+	_, err := linkSealedLayers(storage, stateDir)
+	return err
+}
+
+func (h *Handler) instantiateSealed(ctx context.Context, a *firecrackerCheckpointArtifact, storage, stateDir string, diskLimit uint64) (firecrackerCheckpointFiles, int64, error) {
+	files := a.Files
 	disk, err := os.Stat(files.Overlay)
 	if err != nil {
 		return files, 0, err
@@ -190,11 +211,7 @@ func (h *Handler) instantiateSealed(ctx context.Context, a *firecrackerCheckpoin
 	if err := checkRestoredMemorySize(a.Manifest.MemorySize); err != nil {
 		return files, 0, err
 	}
-	var token [16]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return files, 0, err
-	}
-	if err := os.WriteFile(filepath.Join(storage, "sealed-owner"), []byte(h.sealedScratch+"\n"+hex.EncodeToString(token[:])), 0600); err != nil {
+	if err := h.reserveSealedStorage(storage); err != nil {
 		return files, 0, err
 	}
 	if _, err := h.sealedBridgeCall(ctx, "init", storage, filepath.Dir(files.State)); err != nil {
@@ -213,16 +230,18 @@ func (h *Handler) linkSealedFiles(files firecrackerCheckpointFiles, storage, sta
 	// the private state and record the writable memory pin as their base.
 	files.State = filepath.Join(private, "base", firecrackerCheckpointStateName)
 	files.Memory = filepath.Join(private, "base", firecrackerCheckpointMemoryName)
+	files.Overlay, err = linkSealedLayers(storage, stateDir)
+	return files, err
+}
+
+func linkSealedLayers(storage, stateDir string) (string, error) {
 	for _, name := range []string{"epochs", "lower", "upper.2", "upper.3", "merged.0", "merged.1"} {
 		if err := os.Symlink(filepath.Join(storage, "sealed", name), filepath.Join(stateDir, name)); err != nil {
-			return files, err
+			return "", err
 		}
 	}
-	files.Overlay = filepath.Join(storage, firecrackerCheckpointOverlayName)
-	if err := os.Symlink(filepath.Join(storage, "sealed", firecrackerCheckpointOverlayName), files.Overlay); err != nil {
-		return files, err
-	}
-	return files, nil
+	overlay := filepath.Join(storage, firecrackerCheckpointOverlayName)
+	return overlay, os.Symlink(filepath.Join(storage, "sealed", firecrackerCheckpointOverlayName), overlay)
 }
 
 // Map only the header. The reference worker and the VMM use aligned atomic
@@ -243,16 +262,42 @@ func sealedHeader(path string) ([]byte, error) {
 	return unix.Mmap(int(f.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 }
 
+func sealedWord(header []byte, offset int) *uint32 {
+	return (*uint32)(unsafe.Pointer(&header[offset]))
+}
+
 func cutSealed(header []byte, g uint32) error {
-	word := func(i int) *uint32 { return (*uint32)(unsafe.Pointer(&header[i])) }
-	if g == 0 || g == ^uint32(0) || atomic.LoadUint32(word(4)) != g-1 || atomic.LoadUint32(word(8)) != 0 || !atomic.CompareAndSwapUint32(word(0), g, g+1) {
+	load := func(offset int) uint32 { return atomic.LoadUint32(sealedWord(header, offset)) }
+	if g == 0 || g == ^uint32(0) || load(4) != g-1 || load(8) != 0 ||
+		load(12) != 1 || load(16) != g || load(20) != g || load(24) != g ||
+		!atomic.CompareAndSwapUint32(sealedWord(header, 0), g, g+1) {
 		return errors.New("sealed checkpoint generation or device error at disk cut")
 	}
 	return nil
 }
 
-func (api *firecrackerAPI) createSealedSnapshot(ctx context.Context, local string, hdr []byte, generation uint32) error {
-	err := api.createSnapshotNative(ctx, filepath.Join(local, "vmstate"), filepath.Join(local, "memory"), "", firecrackerSnapshotTypeDiff)
+func (api *firecrackerAPI) createSealedSnapshot(ctx context.Context, local string, hdr []byte, generation uint32, snapshotType string, memoryMiB uint32) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if atomic.LoadUint32(sealedWord(hdr, 16)) != generation {
+		return errors.New("paused VMM did not acknowledge the sealed generation")
+	}
+	atomic.StoreUint32(sealedWord(hdr, 16), 0)
+	atomic.StoreUint32(sealedWord(hdr, 20), generation)
+	memory := filepath.Join(local, "memory")
+	err := api.createSnapshotNative(ctx, filepath.Join(local, "vmstate"), memory, "", snapshotType)
+	if err == nil {
+		// A fresh Full has no parent against which the helper can verify
+		// the logical file size. Never advance from a partial capture.
+		info, statErr := os.Lstat(memory)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() || info.Size() != int64(memoryMiB)<<20 {
+			return errors.New("sealed memory capture does not match the VM")
+		}
+	}
 	if err == nil {
 		// Commit the matching disk epoch before reporting cancellation so
 		// the next prepare can finish the pending generation.
@@ -262,9 +307,6 @@ func (api *firecrackerAPI) createSealedSnapshot(ctx context.Context, local strin
 }
 
 func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.CheckpointConfig, instance *firecrackerInstance, state firecrackerPersistedState, api *firecrackerAPI) (retErr error) {
-	if c.SnapshotType != "" && c.SnapshotType != firecrackerSnapshotTypeDiff {
-		return fmt.Errorf("sealed drive requires a KVM Diff snapshot, got %q", c.SnapshotType)
-	}
 	if err := checkFirecrackerCheckpointDirVacant(c.Directory); err != nil {
 		return err
 	}
@@ -278,16 +320,21 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		return err
 	}
 	defer unix.Munmap(hdr)
-	h.prepareGuestCheckpoint(ctx, state)
-	gen, err := h.sealedBridgeCall(ctx, "prepare", storage, c.Directory)
+	prepared, err := h.sealedBridgeCall(ctx, "prepare", storage, c.Directory)
 	if err != nil {
 		return err
 	}
+	gen, snapshotType, ok := strings.Cut(prepared, " ")
 	g, err := strconv.ParseUint(gen, 10, 32)
-	if err != nil {
-		return fmt.Errorf("invalid sealed checkpoint generation: %w", err)
+	if err != nil || !ok || g == 0 || (snapshotType != firecrackerSnapshotTypeDiff && snapshotType != firecrackerSnapshotTypeFull) {
+		return fmt.Errorf("invalid sealed checkpoint preparation %q", prepared)
+	}
+	if c.SnapshotType != "" && c.SnapshotType != snapshotType {
+		return fmt.Errorf("sealed drive requires a %s snapshot for this generation, got %q", snapshotType, c.SnapshotType)
 	}
 	local := filepath.Join(storage, "sealed", "capture-"+gen)
+	h.prepareGuestCheckpoint(ctx, state)
+	atomic.StoreUint32(sealedWord(hdr, 16), 0)
 	if err := api.pause(ctx); err != nil {
 		return err
 	}
@@ -309,7 +356,7 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		retErr = errors.Join(retErr, releaseSealedGuest(cleanup, state, "error"))
 	}()
 	if err := h.withCheckpointSnapshotMemoryCharge(c.CgroupPath, instance, state, func() error {
-		return api.createSealedSnapshot(ctx, local, hdr, uint32(g))
+		return api.createSealedSnapshot(ctx, local, hdr, uint32(g), snapshotType, state.MemoryMiB)
 	}); err != nil {
 		return err
 	}
@@ -331,7 +378,7 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		Overlay: filepath.Join(c.Directory, firecrackerCheckpointOverlayName),
 	}
 	manifest := &firecrackerCheckpointManifest{
-		SnapshotType: firecrackerSnapshotTypeDiff,
+		SnapshotType: snapshotType,
 		MemorySize:   int64(state.MemoryMiB) << 20,
 		Compat:       compat,
 	}

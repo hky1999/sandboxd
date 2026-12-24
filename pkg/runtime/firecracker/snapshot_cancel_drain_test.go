@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -97,9 +98,25 @@ func TestSealedSnapshotCancellationCutsOnlySuccessfulDiff(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			hdr := make([]byte, 4096)
+			binary.NativeEndian.PutUint32(hdr, 3)
+			binary.NativeEndian.PutUint32(hdr[4:], 2)
+			binary.NativeEndian.PutUint32(hdr[12:], 1)
+			binary.NativeEndian.PutUint32(hdr[16:], 3)
+			local := t.TempDir()
 			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPut || r.URL.Path != "/snapshot/create" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if atomic.LoadUint32(sealedWord(hdr, 20)) != 3 || atomic.LoadUint32(sealedWord(hdr, 16)) != 0 {
+					t.Error("snapshot dispatched without the paused writer handshake")
+				}
+				if code == http.StatusNoContent {
+					if err := os.WriteFile(filepath.Join(local, "memory"), make([]byte, 1<<20), 0600); err != nil {
+						t.Error(err)
+					}
+					atomic.StoreUint32(sealedWord(hdr, 16), 3)
+					atomic.StoreUint32(sealedWord(hdr, 24), 3)
 				}
 				cancel()
 				w.WriteHeader(code)
@@ -107,10 +124,7 @@ func TestSealedSnapshotCancellationCutsOnlySuccessfulDiff(t *testing.T) {
 			go func() { _ = server.Serve(listener) }()
 			defer server.Close()
 			api := newFirecrackerAPI(socket)
-			hdr := make([]byte, 4096)
-			binary.NativeEndian.PutUint32(hdr, 3)
-			binary.NativeEndian.PutUint32(hdr[4:], 2)
-			err = api.createSealedSnapshot(ctx, t.TempDir(), hdr, 3)
+			err = api.createSealedSnapshot(ctx, local, hdr, 3, firecrackerSnapshotTypeDiff, 1)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("expected cancellation, got %v", err)
 			}
