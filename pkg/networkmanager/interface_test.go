@@ -846,3 +846,60 @@ func deviceCIDR(ip string, ones int) *net.IPNet {
 		Mask: net.CIDRMask(ones, 32),
 	}
 }
+
+type leaseStore struct {
+	*store.MockStore
+	first   chan struct{}
+	release chan struct{}
+	writes  int
+}
+
+func (s *leaseStore) StoreRaw(key string, data []byte) error {
+	s.writes++
+	if s.writes == 1 {
+		close(s.first)
+		<-s.release
+	}
+	return s.MockStore.StoreRaw(key, data)
+}
+
+func TestStoreCoalescesLeasesOnlyBeforeSnapshot(t *testing.T) {
+	db := &leaseStore{MockStore: store.NewMockStore(), first: make(chan struct{}), release: make(chan struct{})}
+	m := &InterfaceManager{db: db, usingInterfaces: cmap.New[struct{}]()}
+	done := make(chan error, 4)
+	m.usingInterfaces.Set("a", struct{}{})
+	go func() { done <- m.store() }()
+	select {
+	case <-db.first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first commit did not start")
+	}
+	// These leases missed the first snapshot. They all precede the next.
+	for _, key := range []string{"b", "c", "d"} {
+		m.usingInterfaces.Set(key, struct{}{})
+		go func() { done <- m.store() }()
+	}
+	assert.Eventually(t, func() bool { return m.storeRequests.Load() == 4 }, 5*time.Second, time.Millisecond)
+	assert.Empty(t, done)
+	close(db.release)
+	for range 4 {
+		require.NoError(t, <-done)
+	}
+	require.Equal(t, 2, db.writes)
+	data, err := db.LoadRaw(config.BridgeIpBucket)
+	require.NoError(t, err)
+	var active storedInterfaceIDs
+	require.NoError(t, json.Unmarshal(data, &active))
+	require.ElementsMatch(t, []string{"a", "b", "c", "d"}, active.Items)
+}
+
+func TestStoreFailedSnapshotAcknowledgesNoLeases(t *testing.T) {
+	db := &flakyRawStore{MockStore: store.NewMockStore(), rawErr: errors.New("write failed")}
+	m := &InterfaceManager{db: db, usingInterfaces: cmap.New[struct{}]()}
+	m.usingInterfaces.Set("a", struct{}{})
+	require.ErrorIs(t, m.store(), db.rawErr)
+	require.Zero(t, m.storedThrough)
+	db.rawErr = nil
+	require.NoError(t, m.store())
+	require.Equal(t, uint64(2), m.storedThrough)
+}

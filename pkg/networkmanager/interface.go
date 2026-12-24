@@ -86,6 +86,10 @@ type InterfaceManager struct {
 	// store resource string.
 	db      store.DbStore
 	storeMu sync.Mutex
+	// Each caller registers after changing the active set. A successful
+	// snapshot covers every request registered before enumeration began.
+	storeRequests atomic.Uint64
+	storedThrough uint64 // guarded by storeMu
 
 	// storeMark is used to mark whether the cgroup id need to be stored.
 	// If it's true, manager should not exit.
@@ -814,24 +818,27 @@ func (m *InterfaceManager) store() error {
 	if m.db == nil {
 		return nil
 	}
+	request := m.storeRequests.Add(1)
 	m.storeMu.Lock()
 	defer m.storeMu.Unlock()
+	if request <= m.storedThrough {
+		return nil
+	}
+	// Keys walks the map one shard at a time. Requests arriving during
+	// that walk or the DB write must wait for a subsequent commit.
+	through := m.storeRequests.Load()
 	start := time.Now()
 	defer func() {
 		logrus.Debugf("store network interface %v using id cost: %v ms", m.usingInterfaces.Count(), time.Since(start).Milliseconds())
 	}()
-	dm := m.usingInterfaces.Keys()
-	dmToStr := make([]string, 0, len(dm))
-	for idx := range dm {
-		dmToStr = append(dmToStr, dm[idx])
-	}
-	dataToStore, err := json.Marshal(storedInterfaceIDs{Items: dmToStr})
+	dataToStore, err := json.Marshal(storedInterfaceIDs{Items: m.usingInterfaces.Keys()})
 	if err != nil {
 		return fmt.Errorf("encode network interface using id: %w", err)
 	}
 	if err := m.db.StoreRaw(config.BridgeIpBucket, dataToStore); err != nil {
 		return fmt.Errorf("store network interface using id: %w", err)
 	}
+	m.storedThrough = through
 	return nil
 }
 
