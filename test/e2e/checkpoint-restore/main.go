@@ -112,7 +112,7 @@ func run(value options) error {
 	ctx, cancel := context.WithTimeout(context.Background(), value.timeout)
 	defer cancel()
 	if value.retainInputs && (value.action == "restore" || value.action == "checkpoint") {
-		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v1")
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-checkpoint-retention", "execution-v2")
 	}
 	connection, err := grpc.DialContext(
 		ctx,

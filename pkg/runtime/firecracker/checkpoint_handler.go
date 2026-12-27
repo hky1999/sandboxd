@@ -64,6 +64,9 @@ func (handler *Handler) Checkpoint(
 	instance.operationMu.Lock()
 	defer instance.operationMu.Unlock()
 	state := instance.snapshot()
+	if state.SealedStop != "" {
+		return handler.replaySealedStop(ctx, instance, state, config)
+	}
 	vmm := state.vmm(handler.binary)
 	running, err := vmm.running()
 	if err != nil {
@@ -1285,10 +1288,13 @@ func (handler *Handler) Restore(
 		return fmt.Errorf("release restored Firecracker sandbox: %w", err)
 	}
 	instance.markConfigured()
-	// A restored Firecracker diffs against the memory file it loaded, so the
-	// sandbox-owned base adopts that image and the next checkpoint runs as a
-	// pagemap (Incremental) generation.
-	adoptCheckpointMemory(instance, checkpointFiles.Memory, true)
+	if handler.views != nil {
+		// This is the already verified, mapped input. Keep its identity
+		// even if a subsequent path lookup would temporarily fail.
+		instance.setBaseMemory(checkpointFiles.Memory, true)
+	} else {
+		adoptCheckpointMemory(instance, checkpointFiles.Memory, true)
+	}
 	if err := handler.persistInstance(instance); err != nil {
 		return err
 	}

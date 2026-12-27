@@ -30,8 +30,14 @@ capture() {
     local dir="$CHECKPOINT_ROOT/artifacts/$(cat /proc/sys/kernel/random/uuid)"
     mkdir -m 0700 "$dir"
     images+=("$dir")
-    rpc --action checkpoint --sandbox-id "$1" --checkpoint-dir "$dir" --leave-running=true
+    rpc --action checkpoint --sandbox-id "$1" --checkpoint-dir "$dir" --leave-running="${4:-true}"
     test "$(jq -r .snapshot_type "$dir/manifest.json")" = "$2"
+    jq -e --arg id "$1" --arg out "${dir##*/}" --arg origin "${3:-}" \
+        --arg scope "fs:$(cat "$CHECKPOINT_ROOT/store-scope")" \
+        '.version == 1 and .execution == $id and .output == $out and .scope == $scope
+        and .retained == (if $origin == "" then [] else [$origin] end)
+        and .released == [] and .deferred_reclamation == true' \
+        "$dir/checkpoint-dependencies.json" >/dev/null
 }
 restore() {
     active[$2]=1
@@ -70,10 +76,13 @@ test "$(guest "$id-b" /bin/cat /var/value)" = private
 sample 03-sibling
 no_pins
 release "$id-c"
-capture "$id-b" Diff
+capture "$id-b" Diff "${images[2]##*/}"
+capture "$id-b" Diff "" false
 release "$id-b"
 rm -rf -- "${images[2]}"
 no_pins
 restore 3 "$id-d" private
 release "$id-d"
+restore 4 "$id-e" private
+release "$id-e"
 echo "PASS retained restores, local writes, independent generations and last-reader release"

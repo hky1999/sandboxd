@@ -73,6 +73,9 @@ var (
 )
 
 type firecrackerPersistedState struct {
+	// A stopped capture still belongs to this execution until the server
+	// confirms its output barrier. Replay only that reservation after restart.
+	SealedStop string `json:"sealed_stop,omitempty"`
 	Sealed      bool                      `json:"sealed,omitempty"`
 	ID          string                    `json:"id"`
 	PID         int                       `json:"pid"`
@@ -306,10 +309,14 @@ var _ runtimecore.CheckpointHandler = &Handler{}
 var _ runtimecore.CheckpointRestoreCapabilitiesProvider = &Handler{}
 
 func (handler *Handler) CheckpointRestoreCapabilities() runtimecore.CheckpointRestoreCapabilities {
-	return runtimecore.CheckpointRestoreCapabilities{
+	caps := runtimecore.CheckpointRestoreCapabilities{
 		CheckpointHandoffPath: firecrackerproto.CheckpointHandoffPath,
 		RestoreEnvPath:        firecrackerproto.RestoreEnvPath,
 	}
+	if handler.views != nil {
+		caps.InputPolicy = runtimeapi.CheckpointInputPolicy_CHECKPOINT_INPUT_POLICY_DECLARED_V1
+	}
+	return caps
 }
 
 func (handler *Handler) ValidateStartRequest(
@@ -1701,12 +1708,16 @@ func (handler *Handler) recoverState(
 	// that never checkpointed also pays one Full snapshot here; its ledger
 	// is disarmed, so that is only a completeness cost, never a correctness
 	// one.
-	instance.markBaseMemoryLineageLost()
-	if err := handler.persistInstance(instance); err != nil {
-		logrus.Warnf(
-			"firecracker: persist lineage reset for recovered sandbox %s: %v",
-			state.ID, err,
-		)
+	// Sealed drives track the publishing parent in their local journal.
+	// BaseMemoryPath remains the original lazy input for the entire execution.
+	if !state.Sealed {
+		instance.markBaseMemoryLineageLost()
+		if err := handler.persistInstance(instance); err != nil {
+			logrus.Warnf(
+				"firecracker: persist lineage reset for recovered sandbox %s: %v",
+				state.ID, err,
+			)
+		}
 	}
 	go handler.waitGuest(instance)
 	go handler.monitorRecovered(instance)

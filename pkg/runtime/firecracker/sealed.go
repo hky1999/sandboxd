@@ -422,10 +422,20 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		MemorySize:   int64(state.MemoryMiB) << 20,
 		Compat:       compat,
 	}
+	if h.views != nil {
+		if err := h.views.writeDependencies(state, c); err != nil {
+			return err
+		}
+	}
 	if err := finalizeFirecrackerCheckpointV2(ctx, out, manifest); err != nil {
 		return err
 	}
 	if !c.LeaveRunning {
+		if h.views != nil {
+			if err := h.setSealedStop(instance, c.Directory); err != nil {
+				return err
+			}
+		}
 		return h.finishCheckpointedSandbox(ctx, instance)
 	}
 	return nil
