@@ -65,6 +65,13 @@ func TestLegacyCheckpointReceipt(t *testing.T) {
 	require.ErrorContains(t, err, "legacy incremental.json")
 }
 
+func TestRejectFlatRestoreOfLayeredRAM(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, checkpointBaseName), nil, 0600))
+	_, _, err := openRestoreFiles(filepath.Join(dir, checkpointImageName))
+	require.ErrorContains(t, err, "layered RAM")
+}
+
 func TestIncompleteRestoreMarker(t *testing.T) {
 	for _, name := range []string{"memory-delta.json", "checkpoint.resume-publish.tmp", "filestores/filestores.resume-publish.tmp"} {
 		dir := t.TempDir()

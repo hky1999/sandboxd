@@ -540,7 +540,8 @@ func (c *Client) Checkpoint(
 }
 
 type restoreOpts struct {
-	AutoHead bool `json:"AutoHead,omitempty"`
+	AutoHead    bool `json:"AutoHead,omitempty"`
+	HaveRAMBase bool `json:"HaveRAMBase,omitempty"`
 
 	payload filePayload `json:"-"`
 
@@ -553,6 +554,7 @@ type restoreOpts struct {
 const (
 	checkpointPagesMetadataName = "pages_meta.img"
 	checkpointPagesName         = "pages.img"
+	checkpointBaseName          = "pages.base"
 )
 
 func (o *restoreOpts) filePayload() []*os.File {
@@ -602,7 +604,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		return fmt.Errorf("set network arguments for %s: %w", args.ID, err)
 	}
 	var files []*os.File
-	havePagesFile := false
+	havePagesFile, haveRAMBase := false, false
 	if c.Options.AutomaticCheckpoints {
 		in := args.prepared
 		if in == nil {
@@ -622,7 +624,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 		} else if err := in.retain(state.Sandbox.CheckpointPins); err != nil {
 			return err
 		}
-		files, havePagesFile = in.files, true
+		files, havePagesFile, haveRAMBase = in.files, true, in.haveRAMBase
 	} else {
 		files, havePagesFile, err = openRestoreFiles(imagePath)
 		if err != nil {
@@ -633,6 +635,7 @@ func (c *Client) Restore(ctx context.Context, args StartArgs, imagePath string) 
 
 	opts := &restoreOpts{
 		AutoHead:      c.Options.AutomaticCheckpoints,
+		HaveRAMBase:   haveRAMBase,
 		payload:       filePayload{Files: files},
 		HavePagesFile: havePagesFile,
 		Background:    c.Options.BackgroundRestore || c.Options.LazyDemandOnly,
@@ -713,9 +716,10 @@ func (c *Client) storeStartupWait(id string, conn *rpcClient) error {
 // automaticImage holds one pinned directory and its restore descriptors.
 // runsc interprets the manifest and manages the generation.
 type automaticImage struct {
-	dir   int
-	files []*os.File
-	info  []os.FileInfo
+	dir         int
+	files       []*os.File
+	info        []os.FileInfo
+	haveRAMBase bool
 }
 
 func (a *automaticImage) close() {
@@ -739,7 +743,8 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 		return nil, err
 	}
 	a := &automaticImage{dir: dfd}
-	for i, name := range []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
+	// Both trailing files are optional. A memory-only image can have a base.
+	for i, name := range []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0", checkpointBaseName} {
 		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
 		// A publisher only needs the manifest bytes. Keep the other
 		// identities pinned without opening additional data streams.
@@ -747,8 +752,8 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 			flags = unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW
 		}
 		fd, err := unix.Openat(dfd, name, flags, 0)
-		if i == 4 && errors.Is(err, unix.ENOENT) {
-			break
+		if i >= 4 && errors.Is(err, unix.ENOENT) {
+			continue
 		}
 		if err != nil {
 			a.close()
@@ -762,6 +767,9 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 			return nil, fmt.Errorf("invalid checkpoint file %s", name)
 		}
 		a.info = append(a.info, st)
+		if name == checkpointBaseName {
+			a.haveRAMBase = true
+		}
 		if !warm {
 			continue
 		}
@@ -769,7 +777,7 @@ func openAutomaticImage(imagePath string, warm bool) (*automaticImage, error) {
 		// advisory errors and leave the pages stream entirely demand driven.
 		if i < 3 && st.Size() > 0 {
 			_ = unix.Fadvise(fd, 0, min(st.Size(), 1<<20), unix.FADV_WILLNEED)
-		} else if i == 4 && st.Size() >= 4096 {
+		} else if name == "filestore-0" && st.Size() >= 4096 {
 			_ = unix.Fadvise(fd, 0, 4096, unix.FADV_WILLNEED)
 			_ = unix.Fadvise(fd, st.Size()-4096, 4096, unix.FADV_WILLNEED)
 		}
@@ -799,7 +807,7 @@ func (a *automaticImage) retain(pins string) error {
 	return nil
 }
 
-// Keep the two lazy readers alive when an unlink on another client would
+// Keep lazy readers alive when an unlink on another client would
 // invalidate an open descriptor. runsc delete owns the instance directory.
 func retainOrigin(dfd int, f *os.File, st os.FileInfo, path string) (*os.File, error) {
 	if err := unix.Linkat(dfd, f.Name(), unix.AT_FDCWD, path, 0); err == nil {

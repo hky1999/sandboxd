@@ -168,6 +168,9 @@ func rejectIncomplete(dir string) error {
 			return err
 		}
 		for _, entry := range entries {
+			if sub == "" && entry.Name() == checkpointBaseName {
+				return errors.New("layered RAM requires the parent checkpoint directory")
+			}
 			if entry.Name() == "incremental.json" {
 				return errors.New("legacy incremental.json checkpoint requires the original sandboxd and runsc pair")
 			}

@@ -47,7 +47,8 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 		ref   imageRef
 	}
 	opened := make(map[string]sourceDir, 2)
-	add := func(slot string, reader *imageRef, root bool) error {
+	add := func(reader *imageRef, role string) error {
+		slot := reader.Slot
 		dir := artifactPath(r.rw, slot)
 		entry, ok := opened[slot]
 		if !ok {
@@ -70,17 +71,26 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 			p.files = append(p.files, os.NewFile(uintptr(dup), dir))
 		}
 		actual := entry.ref
-		if reader == nil || actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
+		if actual.Slot != slot || actual.Generation != reader.Generation || actual.Digest != reader.Digest {
 			return errors.New("retained image changed")
 		}
 		fd := int(p.files[entry.index].Fd())
-		b := copyCandidate{Role: checkpointPagesName, Generation: actual.Generation, Digest: actual.Digest, Reader: reader.Pages, Copier: actual.Pages, DirFD: 3 + entry.index}
-		if root {
-			if reader.Root == nil || actual.Root == nil {
-				return errors.New("missing retained root")
+		var src, dst *fileID
+		switch role {
+		case checkpointPagesName:
+			if (actual.Base != nil) != (reader.Base != nil) {
+				return errors.New("retained RAM base changed")
 			}
-			b.Role, b.Reader, b.Copier = "filestore-0", *reader.Root, *actual.Root
+			src, dst = &reader.Pages, &actual.Pages
+		case checkpointBaseName:
+			src, dst = reader.Base, actual.Base
+		case "filestore-0":
+			src, dst = reader.Root, actual.Root
 		}
+		if src == nil || dst == nil {
+			return fmt.Errorf("missing retained %s", role)
+		}
+		b := copyCandidate{Role: role, Generation: actual.Generation, Digest: actual.Digest, Reader: *src, Copier: *dst, DirFD: 3 + entry.index}
 		st, err := checkpointFileStat(fd, b.Role)
 		if err != nil {
 			return err
@@ -93,12 +103,17 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 		return nil
 	}
 	if o.Head != nil {
-		if err := add(o.Head.Slot, o.Head, false); err != nil {
+		if err := add(o.Head, checkpointPagesName); err != nil {
 			return err
+		}
+		if o.Head.Base != nil {
+			if err := add(o.Head, checkpointBaseName); err != nil {
+				return err
+			}
 		}
 	}
 	if o.Origin != nil && o.Origin.Root != nil {
-		if err := add(o.Origin.Slot, o.Origin, true); err != nil {
+		if err := add(o.Origin, "filestore-0"); err != nil {
 			return err
 		}
 	}

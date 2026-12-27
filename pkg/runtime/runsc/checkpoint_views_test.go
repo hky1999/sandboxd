@@ -22,6 +22,7 @@ func TestRetainedSharedSourceDirectory(t *testing.T) {
 	in, err := prepareAutomaticImage(filepath.Join(path, checkpointImageName))
 	require.NoError(t, err)
 	defer in.close()
+	require.False(t, in.haveRAMBase)
 	require.NoError(t, c.acquire("child", path, in))
 	var o inputs
 	require.NoError(t, readRecord(c.path("child"), &o))
@@ -36,6 +37,66 @@ func TestRetainedSharedSourceDirectory(t *testing.T) {
 	var bad copyProvider
 	defer bad.close()
 	require.Error(t, c.candidates(o, &bad))
+}
+
+func TestRAMBaseViews(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root bool
+	}{{"memory", false}, {"withRoot", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testViews(t)
+			slot := uuid.NewString()
+			path := artifactPath(c.roots.rw, slot)
+			dir := filepath.Join(path, "runsc")
+			writeCompletedFixture(t, c, slot, "G1")
+			base := filepath.Join(dir, checkpointBaseName)
+			m := map[string]any{"generation": "G1", "version": 2, "pages_bytes": 4096, "ram_base": map[string]int{"size": 4096}}
+			require.NoError(t, os.Truncate(filepath.Join(dir, checkpointPagesName), 4096))
+			names := []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName}
+			if tc.root {
+				m["root"] = map[string]string{"file": "filestore-0"}
+				names = append(names, "filestore-0")
+			} else {
+				require.NoError(t, os.Remove(filepath.Join(dir, "filestore-0")))
+			}
+			require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), m))
+			// Missing, aliased and truncated bases must not publish a binding.
+			src := inputs{ID: "src"}
+			require.Error(t, c.finish(src, path))
+			require.NoError(t, os.Link(filepath.Join(dir, checkpointPagesName), base))
+			require.Error(t, c.finish(src, path))
+			require.NoError(t, os.Remove(base))
+			require.NoError(t, os.WriteFile(base, []byte("x"), 0600))
+			require.Error(t, c.finish(src, path))
+			require.NoFileExists(t, filepath.Join(path, refFile))
+			require.NoError(t, os.Truncate(base, 4096))
+			require.NoError(t, c.finish(src, path))
+
+			a, err := prepareAutomaticImage(filepath.Join(path, checkpointImageName))
+			require.NoError(t, err)
+			defer a.close()
+			require.True(t, a.haveRAMBase)
+			require.Equal(t, append(names, checkpointBaseName), fileNames(a.files))
+			require.NoError(t, c.acquire("child", path, a))
+			in, err := c.load("child")
+			require.NoError(t, err)
+			require.NotNil(t, in.Head.Base)
+			var p copyProvider
+			defer p.close()
+			require.NoError(t, c.candidates(in, &p))
+			require.Len(t, p.files, 1)
+			require.Len(t, p.Candidates, len(names)-2)
+			require.Equal(t, copyCandidate{checkpointBaseName, "G1", in.Head.Digest, *in.Head.Base, *in.Head.Base, 3}, p.Candidates[1])
+
+			// Keep the original FD open, then replace its name with a new inode.
+			require.NoError(t, os.Remove(base))
+			require.NoError(t, os.WriteFile(base, make([]byte, 4096), 0600))
+			var changed copyProvider
+			defer changed.close()
+			require.ErrorContains(t, c.candidates(in, &changed), "retained copy source changed")
+		})
+	}
 }
 
 func TestRetainedCandidatesAfterHeadAdvance(t *testing.T) {
@@ -154,7 +215,7 @@ func writeCompletedFixture(t *testing.T, c *checkpointViews, slot, gen string) {
 	for _, file := range []string{checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(gen), 0600))
 	}
-	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
+	require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), map[string]any{"version": 1, "generation": gen, "pages_bytes": len(gen), "root": map[string]string{"file": "filestore-0"}}))
 }
 
 func TestArtifactDeclaration(t *testing.T) {

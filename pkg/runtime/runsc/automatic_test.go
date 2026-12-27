@@ -16,7 +16,7 @@ func TestAutomaticCheckpointFiles(t *testing.T) {
 	dir := filepath.Join(base, "runsc")
 	require.NoError(t, os.Mkdir(dir, 0700))
 	img := filepath.Join(base, checkpointImageName)
-	names := []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0"}
+	names := []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName, "filestore-0", checkpointBaseName}
 	for _, name := range names {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0600))
 	}

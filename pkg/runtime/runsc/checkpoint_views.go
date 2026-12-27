@@ -51,6 +51,7 @@ type imageRef struct {
 	Slot, Generation, Digest string
 	Pages                    fileID
 	Root                     *fileID
+	Base                     *fileID `json:",omitempty"`
 }
 
 type inputs struct {

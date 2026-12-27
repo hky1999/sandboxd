@@ -20,7 +20,7 @@ import (
 // describe binds a generation to the actual open files. Hash only the
 // manifest. Reading all pages here would defeat demand restore.
 func describe(slot string, a *automaticImage) (imageRef, error) {
-	if !validKey(slot) || len(a.files) < 4 || len(a.files) > 5 {
+	if !validKey(slot) || len(a.files) < 4 || len(a.files) > 6 {
 		return imageRef{}, errors.New("invalid automatic checkpoint members")
 	}
 	size := a.info[0].Size()
@@ -32,15 +32,25 @@ func describe(slot string, a *automaticImage) (imageRef, error) {
 		return imageRef{}, err
 	}
 	var m struct {
+		Version    int
 		Generation string
 		Pages      int64 `json:"pages_bytes"`
 		Root       *struct{ File string }
+		Base       *struct{ Size int64 } `json:"ram_base"`
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return imageRef{}, err
 	}
-	if m.Generation == "" || m.Pages != a.info[3].Size() || (m.Root != nil) != (len(a.files) == 5) || m.Root != nil && m.Root.File != "filestore-0" {
+	hasRoot := len(a.files) > 4 && a.files[4].Name() == "filestore-0"
+	if m.Generation == "" || m.Pages != a.info[3].Size() || (m.Root != nil) != hasRoot || m.Root != nil && m.Root.File != "filestore-0" {
 		return imageRef{}, errors.New("automatic manifest and members disagree")
+	}
+	version := 1
+	if m.Base != nil {
+		version = 2
+	}
+	if m.Version != version || (m.Base != nil) != a.haveRAMBase {
+		return imageRef{}, errors.New("automatic manifest and RAM base disagree")
 	}
 	ref := imageRef{Slot: slot, Generation: m.Generation, Digest: fmt.Sprintf("%x", sha256.Sum256(b))}
 	ref.Pages, err = identityOf(a.files[3])
@@ -53,6 +63,16 @@ func describe(slot string, a *automaticImage) (imageRef, error) {
 			return imageRef{}, err
 		}
 		ref.Root = &st
+	}
+	if m.Base != nil {
+		st, err := identityOf(a.files[len(a.files)-1])
+		if err != nil {
+			return imageRef{}, err
+		}
+		if st.Size <= 0 || st.Size != m.Base.Size || st == ref.Pages {
+			return imageRef{}, errors.New("invalid RAM base member")
+		}
+		ref.Base = &st
 	}
 	return ref, nil
 }
@@ -113,6 +133,9 @@ func (c *checkpointViews) acquire(id, path string, a *automaticImage) error {
 	}
 	if marked.Image.Generation != ref.Generation || marked.Image.Digest != ref.Digest {
 		return errors.New("checkpoint generation mismatch")
+	}
+	if (marked.Image.Base == nil) != (ref.Base == nil) || ref.Base != nil && marked.Image.Base.Size != ref.Base.Size {
+		return errors.New("checkpoint RAM base mismatch")
 	}
 	if _, err := os.Lstat(c.path(id)); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("existing checkpoint inputs")
