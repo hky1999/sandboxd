@@ -237,6 +237,8 @@ incremental base is adopted, a bounded sandboxd worker issues
 writeback but does not wait for I/O completion and does not strengthen the
 artifact's durability contract.
 
+Each sandboxd process admits one Firecracker checkpoint and up to eight Firecracker restores independently. A checkpoint holds its permit through the runtime's capture and publication work. The server's subsequent output sync runs outside that permit. Each restore still checks host memory headroom and the destination cgroup limit. The concurrency ceiling does not guarantee admission when resources are scarce. These limits are shared by the Firecracker handlers in the process. The source sandbox's checkpoint and deletion guards remain in effect.
+
 On cgroup v2, sandboxd keeps snapshot page-cache charges out of the sandbox
 cgroup without changing its memory limit. A container's cgroup namespace root
 can still be a non-root domain cgroup in the host hierarchy, so moving a process

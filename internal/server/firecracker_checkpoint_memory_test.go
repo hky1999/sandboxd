@@ -22,6 +22,7 @@ import (
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFirecrackerCheckpointHeadroom(t *testing.T) {
@@ -45,24 +46,49 @@ func TestAddResourceMemory(t *testing.T) {
 	assert.Equal(t, int64(math.MaxInt64), resources.MemoryLimitInBytes)
 }
 
-func TestFirecrackerCheckpointMemorySlotHonorsCancellation(t *testing.T) {
+func TestFirecrackerMemorySlotsSeparateCaptureAndRestore(t *testing.T) {
 	service := &sandboxService{}
-	release, err := service.acquireFirecrackerCheckpointMemorySlot(
-		context.Background(),
-	)
-	assert.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = service.acquireFirecrackerCheckpointMemorySlot(ctx)
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	acquire := func(checkpoint bool) func() {
+		t.Helper()
+		release, err := service.acquireFirecrackerMemorySlot(ctx, checkpoint)
+		require.NoError(t, err)
+		return release
+	}
+	blocked := func(checkpoint bool) {
+		t.Helper()
+		wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer stop()
+		_, err := service.acquireFirecrackerMemorySlot(wait, checkpoint)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
 
-	release()
-	release, err = service.acquireFirecrackerCheckpointMemorySlot(
-		context.Background(),
-	)
-	assert.NoError(t, err)
-	release()
+	capture := acquire(true)
+	for range firecrackerRestoreConcurrency - 1 {
+		defer acquire(false)()
+	}
+	restore := acquire(false)
+	blocked(true)
+	blocked(false)
+
+	capture()
+	defer acquire(true)()
+	blocked(false)
+	restore()
+	defer acquire(false)()
+	blocked(true)
+}
+
+func TestFirecrackerMemorySlotsRejectCanceledContext(t *testing.T) {
+	service := &sandboxService{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, checkpoint := range []bool{true, false} {
+		release, err := service.acquireFirecrackerMemorySlot(ctx, checkpoint)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, release)
+	}
 }
 
 func TestShouldRaiseFirecrackerCheckpointMemoryLimit(t *testing.T) {

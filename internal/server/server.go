@@ -109,25 +109,26 @@ type sandboxService struct {
 
 	fsMgr *fsManager
 
-	ready                             atomic.Bool
-	recoveryReady                     atomic.Bool
-	rebootGate                        *rebootGate
-	deleteGroup                       singleflight.Group
-	runtimeDeleteTimeout              time.Duration
-	aclRecoveryMu                     contextlock.RWMutex
-	aclStartingOwners                 sync.Map // string -> struct{}; mutations share aclRecoveryMu
-	captureDeleteLocks                keyedlock.Locks
-	aclSandboxLocks                   keyedlock.Locks
-	runscACLRecoveryPending           atomic.Bool
-	checkpointMu                      sync.Mutex
-	checkpointing                     map[string]string
-	stopGuestPull                     func()
-	cleanupCancel                     chan struct{}
-	cleanupWait                       sync.WaitGroup
-	restoreAdmissionMu                sync.Mutex
-	restoreAdmissionSlots             chan struct{}
-	firecrackerCheckpointMemorySlotMu sync.Mutex
-	firecrackerCheckpointMemorySlot   chan struct{}
+	ready                            atomic.Bool
+	recoveryReady                    atomic.Bool
+	rebootGate                       *rebootGate
+	deleteGroup                      singleflight.Group
+	runtimeDeleteTimeout             time.Duration
+	aclRecoveryMu                    contextlock.RWMutex
+	aclStartingOwners                sync.Map // string -> struct{}; mutations share aclRecoveryMu
+	captureDeleteLocks               keyedlock.Locks
+	aclSandboxLocks                  keyedlock.Locks
+	runscACLRecoveryPending          atomic.Bool
+	checkpointMu                     sync.Mutex
+	checkpointing                    map[string]string
+	stopGuestPull                    func()
+	cleanupCancel                    chan struct{}
+	cleanupWait                      sync.WaitGroup
+	restoreAdmissionMu               sync.Mutex
+	restoreAdmissionSlots            chan struct{}
+	firecrackerMemorySlotsOnce       sync.Once
+	firecrackerCheckpointMemorySlots chan struct{}
+	firecrackerRestoreMemorySlots    chan struct{}
 }
 
 // loadRuntimeHandlers loads runtime handlers with exponential backoff.
