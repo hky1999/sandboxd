@@ -32,6 +32,12 @@ capture() {
     images+=("$dir")
     rpc --action checkpoint --sandbox-id "$1" --checkpoint-dir "$dir" --leave-running="${4:-true}"
     test "$(jq -r .snapshot_type "$dir/manifest.json")" = "$2"
+    if [[ -n ${EXPECT_DAX_VERITY:-} ]]; then
+        jq -e --arg digest "$EXPECT_DAX_VERITY" \
+            '.version == 3 and .dax_root.device == "virtio-pmem" and
+             .dax_root.read_only == true and .dax_root.fsverity_sha256 == $digest' \
+            "$dir/manifest.json" >/dev/null
+    fi
     jq -e --arg id "$1" --arg out "${dir##*/}" --arg origin "${3:-}" \
         --arg scope "fs:$(cat "$CHECKPOINT_ROOT/store-scope")" \
         '.version == 1 and .execution == $id and .output == $out and .scope == $scope

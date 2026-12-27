@@ -741,13 +741,35 @@ checkpoint_rw_root = "/juicefs/checkpoints"
 checkpoint_ro_root = "/juicefs-ro/checkpoints"
 ```
 
-The owner reserves a unique `artifacts/<UUID>` directory for each capture. It must durably retain the restore input **before** sending Start and keep that reference until execution cleanup is confirmed, including after timeouts, disconnection and restarts. The owner sends `x-checkpoint-retention: execution-v2` on restore and checkpoint. The header declares this lifetime contract and grants no access by itself. Never unlink a live input or reuse its UUID. Withdrawing a public name is safe if the underlying directory remains protected. Keep the mounts stable. This profile requires v2 disk checkpoints without virtio-fs.
+The owner reserves a unique `artifacts/<UUID>` directory for each capture. It must durably retain the restore input **before** sending Start and keep that reference until execution cleanup is confirmed, including after timeouts, disconnection and restarts. The owner sends `x-checkpoint-retention: execution-v2` on restore and checkpoint. The header declares this lifetime contract and grants no access by itself. Never unlink a live input or reuse its UUID. Withdrawing a public name is safe if the underlying directory remains protected. Keep the mounts stable. This profile requires sealed disk checkpoints without virtio-fs. Both block and read-only pmem roots are supported.
 
 Restore reads metadata, VM state, the original disk and RAM through the read-only client. No shared pin or workspace is created. Private disk writes and captured dirty ranges stay on local XFS. When publishing the first child, sandboxd verifies the store identity, slot, manifest digest, remote inode numbers and sizes before using the writer-side copy source. Later captures use private publication parents on the writer. The running VM keeps its original read-only input. Deleting an instance with published generations cleans up its publisher scratch separately from public artifact GC.
 
 The isolated test owner in `test/e2e/firecracker-sealed-retained.sh` exercises this contract. Set `SOCKET`, `EROFS_ROOTFS`, `CHECKPOINT_ROOT` (the writable store prefix) and `SEALED_SCRATCH` (an empty dedicated scratch directory). To record client counters also set `PUBLISH_MOUNT`, `READ_MOUNT` and an existing local `STATS_DIR`. Never run the test owner against a live catalog.
 
 The dual-view handler advertises `DECLARED_V1` and writes the same `checkpoint-dependencies.json` receipt as runsc. The live guest retains only its original lazy input, if present. The publishing parent has a private inode, so the execution can drop the public output hold after publication. The snapshot store still owns the published artifact. On a stopped capture the server retains the reservation through output sync. Retry `CHECKPOINT_RETRY_RESERVED` on that same directory. Replay checks the receipt and image before finishing the stop and syncing again. A timeout alone never authorizes a new capture.
+
+#### Optional read-only virtio-pmem root
+
+For frequently used EROFS images, the sealed Firecracker handler can expose an immutable root through virtio-pmem. Only the root changes. The private ext4 disk still uses virtio-blk and the same checkpoint path. Directory roots and virtio-fs mounts keep their existing devices. Leave the list empty to disable this feature.
+
+```toml
+[plugin.runtime.firecracker]
+prewarmed_erofs_verity = []
+```
+
+Provision the root on each target node outside the sandbox lifecycle. Use a local filesystem with fs-verity, an EROFS guest kernel with virtio-pmem and DAX, and a matching guest agent. The [fixture preparation tool](../test/e2e/prewarmed-erofs/pool.py) needs Linux and `mkfs.erofs`. Run it as the daemon's effective user.
+
+```sh
+python3 test/e2e/prewarmed-erofs/pool.py prepare /path/to/root /pool/task.erofs
+python3 test/e2e/prewarmed-erofs/pool.py warm /pool/task.erofs
+```
+
+Approve the emitted `fsverity_sha256` in `prewarmed_erofs_verity`. This digest covers the fs-verity descriptor. Use uncompressed EROFS without inline data and pad to a multiple of 2 MiB, up to 16 GiB. Copy the prepared bytes to other nodes with the same verity parameters. Warm the image before accepting requests. The residency check is a point-in-time observation and does not pin memory.
+
+On a new VM sandboxd passes the verified read-only descriptor to the VMM. The guest mounts EROFS with `dax=always` and checks the DAX attribute on `/bin/sh`. Cold or unapproved images start on a block device. If the device or guest does not support DAX, a block retry requires successful cleanup of the first attempt.
+
+A v3 manifest binds the root device, format, length, read-only flag and verity digest. Restore requires a warm, approved image matching that contract, even at a different path. A mismatch fails before VMM startup. Existing v2 block snapshots retain their device layout. Set `EXPECT_DAX_VERITY` in the retained test above to check the identity on every generation.
 
 #### Capture and recovery
 

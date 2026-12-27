@@ -956,6 +956,22 @@ func (handler *Handler) Restore(
 	if err != nil {
 		return err
 	}
+	var daxFile *os.File
+	if artifact.Manifest != nil && artifact.Manifest.DAXRoot != nil {
+		if handler.sealedHelper == "" || len(plan.virtioFSExports) != 0 {
+			return errors.New("restore of a read-only pmem snapshot requires sealed incremental storage")
+		}
+		file, contract, err := openWarmDAXRoot(plan.rootDrive.Path, handler.daxImages)
+		if err != nil {
+			return fmt.Errorf("restore requires qualified resident read-only pmem root: %w", err)
+		}
+		defer file.Close()
+		if *contract != *artifact.Manifest.DAXRoot {
+			return errors.New("restore read-only pmem root identity mismatch")
+		}
+		daxFile = file
+		plan.useDAX(contract)
+	}
 	checkpointHasVirtioFS := artifact.Manifest != nil && artifact.Manifest.VirtioFS
 	requestedVirtioFS := len(plan.virtioFSExports) > 0
 	if checkpointHasVirtioFS != requestedVirtioFS {
@@ -1050,7 +1066,7 @@ func (handler *Handler) Restore(
 	tPrepared := time.Now()
 	sealed := handler.sealedHelper != "" && artifact.Layout == firecrackerCheckpointLayoutV2Directory && !checkpointHasVirtioFS
 	if handler.views != nil && !sealed {
-		return errors.New("retained Firecracker checkpoints require a sealed v2 drive")
+		return errors.New("retained Firecracker checkpoints require a sealed drive")
 	}
 	var checkpointFiles firecrackerCheckpointFiles
 	var readonlyMemory *os.File
@@ -1159,6 +1175,9 @@ func (handler *Handler) Restore(
 		"--api-sock", apiPath,
 		"--id", startConfig.ID,
 	)
+	if daxFile != nil {
+		command.ExtraFiles = []*os.File{daxFile}
+	}
 	command.Env = sealedVMMEnv(sealed)
 	command.Dir = stateDir
 	command.Stdout = stdout
@@ -1175,6 +1194,7 @@ func (handler *Handler) Restore(
 	}
 	instance := &firecrackerInstance{
 		state: firecrackerPersistedState{
+			DAXRoot:     plan.daxRoot,
 			ID:          startConfig.ID,
 			PID:         command.Process.Pid,
 			BundlePath:  bundlePath,

@@ -418,6 +418,7 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		Overlay: filepath.Join(c.Directory, firecrackerCheckpointOverlayName),
 	}
 	manifest := &firecrackerCheckpointManifest{
+		DAXRoot:      state.DAXRoot,
 		SnapshotType: snapshotType,
 		MemorySize:   int64(state.MemoryMiB) << 20,
 		Compat:       compat,

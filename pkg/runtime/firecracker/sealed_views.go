@@ -288,7 +288,9 @@ func (h *Handler) replaySealedStop(ctx context.Context, instance *firecrackerIns
 	if err != nil {
 		return err
 	}
-	if a.Manifest == nil || a.Manifest.MemorySize != int64(state.MemoryMiB)<<20 {
+	if a.Manifest == nil || a.Manifest.MemorySize != int64(state.MemoryMiB)<<20 ||
+		(a.Manifest.DAXRoot == nil) != (state.DAXRoot == nil) ||
+		(state.DAXRoot != nil && *a.Manifest.DAXRoot != *state.DAXRoot) {
 		return errors.New("invalid Firecracker stopping checkpoint")
 	}
 	if err := h.digestCache.verifyFirecrackerCheckpointDigests(ctx, a); err != nil {

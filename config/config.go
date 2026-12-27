@@ -286,6 +286,8 @@ type RuncConfig struct {
 
 // FirecrackerConfig contains immutable guest boot artifacts and VM defaults.
 type FirecrackerConfig struct {
+	// PrewarmedEROFSVerity admits only prepared, immutable EROFS images. An empty list disables pmem.
+	PrewarmedEROFSVerity []string `toml:"prewarmed_erofs_verity" json:"prewarmedEROFSVerity,omitempty"`
 	// SealedCheckpointHelper and SealedCheckpointScratch enable sealed disk generations
 	// on restore with the matching runtime helper and a private shared directory.
 	SealedCheckpointHelper  string `toml:"sealed_checkpoint_helper" json:"sealedCheckpointHelper"`
