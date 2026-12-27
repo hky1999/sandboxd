@@ -47,7 +47,7 @@ func describe(slot string, a *automaticImage) (imageRef, error) {
 	}
 	version := 1
 	if m.Base != nil {
-		version = 2
+		version = 3
 	}
 	if m.Version != version || (m.Base != nil) != a.haveRAMBase {
 		return imageRef{}, errors.New("automatic manifest and RAM base disagree")

@@ -51,7 +51,7 @@ func TestRAMBaseViews(t *testing.T) {
 			dir := filepath.Join(path, "runsc")
 			writeCompletedFixture(t, c, slot, "G1")
 			base := filepath.Join(dir, checkpointBaseName)
-			m := map[string]any{"generation": "G1", "version": 2, "pages_bytes": 4096, "ram_base": map[string]int{"size": 4096}}
+			m := map[string]any{"generation": "G1", "version": 3, "pages_bytes": 4096, "ram_base": map[string]int{"size": 4096}}
 			require.NoError(t, os.Truncate(filepath.Join(dir, checkpointPagesName), 4096))
 			names := []string{"manifest.json", checkpointImageName, checkpointPagesMetadataName, checkpointPagesName}
 			if tc.root {
@@ -71,6 +71,11 @@ func TestRAMBaseViews(t *testing.T) {
 			require.Error(t, c.finish(src, path))
 			require.NoFileExists(t, filepath.Join(path, refFile))
 			require.NoError(t, os.Truncate(base, 4096))
+			m["version"] = 2
+			require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), m))
+			require.Error(t, c.finish(src, path))
+			m["version"] = 3
+			require.NoError(t, writeRecord(filepath.Join(dir, "manifest.json"), m))
 			require.NoError(t, c.finish(src, path))
 
 			a, err := prepareAutomaticImage(filepath.Join(path, checkpointImageName))
