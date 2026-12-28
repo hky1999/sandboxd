@@ -151,14 +151,16 @@ elif action == "prepare":
         capture.mkdir(exist_ok=True)
         if any(capture.iterdir()):
             raise RuntimeError("unexpected contents in uncommitted capture")
+        full = g == 1 and seed.exists()
         state["pending"] = {
+            "full_memory": full,
             "generation": g,
             "target": str(scratch / str(g)),
             "id": str(uuid.uuid4()),
             "phase": "preparing",
         }
         cp.save_state(work, state)
-        print(g, "Full" if g == 1 and seed.exists() else "Diff")
+        print(g, "Full" if full else "Diff")
 elif action == "finish":
     with (work / "epochs").open("r+b") as f, mmap.mmap(f.fileno(), 0) as mm:
         state = json.loads((work / "state.json").read_text())

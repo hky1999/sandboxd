@@ -775,7 +775,7 @@ A v3 manifest binds the root device, format, length, read-only flag and verity d
 
 #### Capture and recovery
 
-Use the ordinary Restore and Checkpoint RPCs with an empty snapshot type. A new VM uses its freshly formatted ext4 disk as an immutable local lower. The first checkpoint takes a Full RAM snapshot and includes the allocated sectors of that disk plus all writes since boot. Later checkpoints use KVM Diff and the disk writes since the last cut. A restored VM starts with Diff immediately. No restore or caller-supplied parent is needed between saves.
+Use the ordinary Restore and Checkpoint RPCs with an empty snapshot type. A new VM uses its freshly formatted ext4 disk as an immutable local lower. The first checkpoint takes a Full RAM snapshot and includes the allocated sectors of that disk plus all writes since boot. The matching Firecracker VMM and helper can store zero regions of a new Full as holes and preserve them in the local comparison image. The pending record distinguishes these zeros from gaps in a Diff that inherit existing contents. Later checkpoints use KVM Diff and the disk writes since the last cut. A restored VM starts with Diff immediately. No restore or caller-supplied parent is needed between saves.
 
 With leave-running set, the handler drains the device and saves RAM and vmstate locally while paused, switches to the next writable layer, resumes and releases the guest checkpoint handoff, then merges local ranges and publishes in parallel. The RPC waits for the complete disk, RAM, vmstate and v2 manifest. A stopping capture keeps the guest paused until commit and then stops it. Each exported directory can be restored independently with a sandboxd reader that accepts the Diff manifest type.
 
