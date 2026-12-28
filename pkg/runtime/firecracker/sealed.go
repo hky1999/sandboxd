@@ -362,13 +362,12 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	}
 	defer unix.Munmap(hdr)
 	started := time.Now()
-	// Bound workspace preparation with the same reservation as capture.
-	// Starting every helper at once can starve the still-running guests.
-	releaseCapture, err := h.reserveCapture(ctx, state.MemoryMiB)
+	weight := instance.captureBytes(state.MemoryMiB)
+	reservation, err := h.reserveCapture(ctx, weight)
 	if err != nil {
 		return err
 	}
-	defer releaseCapture()
+	defer reservation.release()
 	admitted := time.Now()
 	prepared, err := h.sealedBridgeCall(ctx, "prepare", storage, c.Directory)
 	if err != nil {
@@ -384,6 +383,24 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	}
 	local := filepath.Join(storage, "sealed", "capture-"+gen)
 	preparedAt := time.Now()
+	// Prepare direct writes while earlier dumps use the disk. Recheck after
+	// recovery too. Never upgrade a partial reservation in place, which
+	// could deadlock other upgrades.
+	if snapshotType == firecrackerSnapshotTypeFull && weight < int64(state.MemoryMiB)<<20 {
+		reservation.release()
+		weight = int64(state.MemoryMiB) << 20
+		reservation, err = h.reserveCapture(ctx, weight)
+		if err != nil {
+			return err
+		}
+		defer reservation.release()
+	}
+	if snapshotType == firecrackerSnapshotTypeDiff {
+		if err := h.paceCapture(ctx, weight, preparedAt.Sub(admitted)); err != nil {
+			return err
+		}
+	}
+	flushing := time.Now()
 	h.prepareGuestCheckpoint(ctx, state)
 	atomic.StoreUint32(sealedWord(hdr, 16), 0)
 	pausing := time.Now()
@@ -408,8 +425,12 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		}
 		retErr = errors.Join(retErr, releaseSealedGuest(cleanup, state, "error"))
 	}()
+	var native time.Duration
 	if err := h.withCheckpointSnapshotMemoryCharge(c.CgroupPath, instance, state, func() error {
-		return api.createSealedSnapshot(ctx, local, hdr, uint32(g), snapshotType, state.MemoryMiB)
+		start := time.Now()
+		err := api.createSealedSnapshot(ctx, local, hdr, uint32(g), snapshotType, state.MemoryMiB)
+		native = time.Since(start)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -423,11 +444,28 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 			return err
 		}
 	}
-	releaseCapture()
+	// Wake the existing writer immediately after handoff. The publisher
+	// still verifies the result on the original descriptors before use.
+	const syncRequest = 28 // SYNC_REQUEST in the sealed writer protocol.
+	atomic.StoreUint32(sealedWord(hdr, syncRequest), uint32(g))
+	if snapshotType == firecrackerSnapshotTypeFull {
+		reservation.release()
+	}
 	handedOff := time.Now()
+	instance.bufferedBoot = false
+	if snapshotType == firecrackerSnapshotTypeDiff {
+		var info unix.Stat_t
+		if err := unix.Lstat(filepath.Join(local, "memory"), &info); err == nil {
+			instance.lastDiffBytes = info.Blocks * 512
+		}
+		// The actual sparse allocation is known now. Do not queue while
+		// holding a partial reservation if the estimate was too small.
+		reservation.reduceTo(instance.captureBytes(state.MemoryMiB) / captureHeadroom)
+	}
 	if _, err := h.sealedBridgeCall(ctx, "finish", storage, c.Directory); err != nil {
 		return err
 	}
+	reservation.release()
 	out := firecrackerCheckpointFiles{
 		State:   filepath.Join(c.Directory, firecrackerCheckpointStateName),
 		Memory:  filepath.Join(c.Directory, firecrackerCheckpointMemoryName),
@@ -447,8 +485,8 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	if err := finalizeFirecrackerCheckpointV2(ctx, out, manifest); err != nil {
 		return err
 	}
-	logrus.Infof("firecracker: sealed checkpoint %s type=%s live=%t prepare=%s wait=%s flush=%s pause=%s capture=%s handoff=%s publish=%s",
-		c.ID, snapshotType, c.LeaveRunning, preparedAt.Sub(admitted), admitted.Sub(started), pausing.Sub(preparedAt),
+	logrus.Infof("firecracker: sealed checkpoint %s type=%s live=%t charge=%d allocation=%d native=%s prepare=%s wait=%s flush=%s pause=%s capture=%s handoff=%s publish=%s",
+		c.ID, snapshotType, c.LeaveRunning, weight, instance.lastDiffBytes, native, preparedAt.Sub(admitted), admitted.Sub(started)+flushing.Sub(preparedAt), pausing.Sub(flushing),
 		paused.Sub(pausing), captured.Sub(paused), handedOff.Sub(captured), time.Since(handedOff))
 	if !c.LeaveRunning {
 		if h.views != nil {

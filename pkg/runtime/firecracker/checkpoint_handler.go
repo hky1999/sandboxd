@@ -161,12 +161,12 @@ func (handler *Handler) Checkpoint(
 	}
 	tPrepared := time.Now()
 
-	releaseCapture, err := handler.reserveCapture(ctx, state.MemoryMiB)
+	reservation, err := handler.reserveCapture(ctx, int64(state.MemoryMiB)<<20)
 	if err != nil {
 		discardUnsealedFirecrackerCheckpoint(files)
 		return err
 	}
-	defer releaseCapture()
+	defer reservation.release()
 	tAdmitted := time.Now()
 	handler.prepareGuestCheckpoint(ctx, state)
 	tFlushed := time.Now()
@@ -277,7 +277,7 @@ func (handler *Handler) Checkpoint(
 			}
 		}
 	}
-	releaseCapture()
+	reservation.release()
 	tResumed := time.Now()
 
 	// Post-resume tail: seal the logical generation and adopt its base without

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -166,14 +167,14 @@ func TestReserveCaptureByMemory(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		release, err := h.reserveCapture(ctx, size)
+		reservation, err := h.reserveCapture(ctx, int64(size)<<20)
 		require.NoError(t, err)
-		return release
+		return reservation.release
 	}
 	first, second := take(1536), take(512)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
-	_, err := h.reserveCapture(ctx, 512)
+	_, err := h.reserveCapture(ctx, 512<<20)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	first()
 	first()
@@ -182,7 +183,100 @@ func TestReserveCaptureByMemory(t *testing.T) {
 	take(4096)()
 	take(0)()
 	unbounded := &Handler{}
-	release, err := unbounded.reserveCapture(t.Context(), 8192)
+	reservation, err := unbounded.reserveCapture(t.Context(), 8192<<20)
 	require.NoError(t, err)
-	release()
+	reservation.release()
+}
+
+func TestSealedCaptureCharge(t *testing.T) {
+	// The same RAM size can produce completely different sparse captures.
+	const ram = 1024
+	vm := &firecrackerInstance{}
+	require.Equal(t, int64(ram)<<20, (&firecrackerInstance{bufferedBoot: true}).captureBytes(ram))
+	cold := vm.captureBytes(ram)
+	require.Positive(t, cold)
+	require.Less(t, cold, int64(ram)<<20)
+	vm.lastDiffBytes = 4 << 20
+	small := vm.captureBytes(ram)
+	require.Positive(t, small)
+	require.Less(t, small, cold)
+	vm.lastDiffBytes = 64 << 20
+	require.Greater(t, vm.captureBytes(ram), cold)
+	// Allocation may include delayed allocations beyond the file length.
+	vm.lastDiffBytes = 2 << 30
+	require.Equal(t, int64(ram)<<20, vm.captureBytes(ram))
+	require.Equal(t, int64(128)<<20, vm.captureBytes(128))
+	// A new execution never inherits this scheduling hint.
+	require.Equal(t, cold, (&firecrackerInstance{}).captureBytes(ram))
+}
+
+func TestSealedCaptureSharesBudgetWithFull(t *testing.T) {
+	const limit = 2 << 30
+	h := &Handler{checkpointMemoryMax: limit, captureMemory: semaphore.NewWeighted(limit)}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	full, err := h.reserveCapture(ctx, 1<<30)
+	require.NoError(t, err)
+	var releases []func()
+	for _, bytes := range []int64{0, 4 << 20, 8 << 20} {
+		vm := &firecrackerInstance{lastDiffBytes: bytes}
+		reservation, err := h.reserveCapture(ctx, vm.captureBytes(1024))
+		require.NoError(t, err)
+		releases = append(releases, reservation.release)
+	}
+	require.False(t, h.captureMemory.TryAcquire(1<<30))
+	for _, release := range releases {
+		release()
+		release()
+	}
+	full.release()
+	require.True(t, h.captureMemory.TryAcquire(limit))
+	h.captureMemory.Release(limit)
+	cancel()
+	_, err = h.reserveCapture(ctx, 4096)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, h.captureMemory.TryAcquire(limit))
+	h.captureMemory.Release(limit)
+}
+
+func TestSealedCapturePublishCharge(t *testing.T) {
+	const limit = 2 << 30
+	h := &Handler{checkpointMemoryMax: limit, captureMemory: semaphore.NewWeighted(limit)}
+	weight := (&firecrackerInstance{}).captureBytes(1024)
+	r, err := h.reserveCapture(t.Context(), weight)
+	require.NoError(t, err)
+	r.reduceTo(r.held / captureHeadroom)
+	require.True(t, h.captureMemory.TryAcquire(limit-weight/captureHeadroom))
+	require.False(t, h.captureMemory.TryAcquire(1))
+	r.release()
+	r.release()
+	require.True(t, h.captureMemory.TryAcquire(weight/captureHeadroom))
+	h.captureMemory.Release(limit)
+}
+
+func TestSealedCapturePacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Handler{checkpointMemoryMax: 2 << 30}
+		const weight = 256 << 20
+		start := time.Now()
+		require.NoError(t, h.paceCapture(t.Context(), weight, 80*time.Millisecond))
+		require.Equal(t, start, time.Now(), "first capture does not queue")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, h.paceCapture(ctx, weight, time.Second), context.Canceled)
+		require.NoError(t, h.paceCapture(t.Context(), weight, time.Second))
+		require.Equal(t, 20*time.Millisecond, time.Since(start))
+
+		ctx, cancel = context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, h.paceCapture(ctx, weight, time.Second), context.DeadlineExceeded)
+		require.Equal(t, 21*time.Millisecond, time.Since(start))
+
+		time.Sleep(time.Second)
+		idle := time.Now()
+		require.NoError(t, h.paceCapture(t.Context(), weight, time.Second))
+		require.NoError(t, h.paceCapture(t.Context(), h.checkpointMemoryMax, time.Second))
+		require.NoError(t, (&Handler{}).paceCapture(t.Context(), weight, time.Second))
+		require.Equal(t, idle, time.Now())
+	})
 }

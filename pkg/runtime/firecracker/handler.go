@@ -125,6 +125,12 @@ type firecrackerInstance struct {
 	vmmExit     chan error
 	doneOnce    sync.Once
 	operationMu sync.Mutex
+
+	// Sealed scheduling hints, guarded by operationMu. The helper still
+	// determines the snapshot type, including after daemon recovery.
+	bufferedBoot  bool
+	lastDiffBytes int64
+
 	// Serialize background filesystem operations with retirement and ID reuse.
 	artifactsMu sync.Mutex
 	deleting    bool
@@ -231,6 +237,8 @@ type Handler struct {
 	checkpointCgroup    string
 	checkpointMemoryMax int64
 	captureMemory       *semaphore.Weighted
+	captureMu           sync.Mutex
+	nextCapture         time.Time
 
 	sealedHelper          string
 	sealedScratch         string
@@ -918,6 +926,7 @@ func (handler *Handler) startOnce(ctx context.Context, startConfig runtimecore.S
 		return fmt.Errorf("start Firecracker VMM: %w", err)
 	}
 	instance := &firecrackerInstance{
+		bufferedBoot: sealed,
 		state: firecrackerPersistedState{
 			DAXRoot:     plan.daxRoot,
 			ID:          startConfig.ID,
