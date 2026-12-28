@@ -17,6 +17,7 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"log"
 	"net"
 
 	"github.com/vishvananda/netlink"
@@ -48,10 +49,20 @@ func retiredTCP(s *netlink.Socket, old []netlink.Addr, current net.IP) bool {
 }
 
 func retireGuestTCP(old []netlink.Addr, current net.IP) error {
+	if len(old) == 1 && old[0].IP.Equal(current) {
+		return nil
+	}
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		sockets, err := netlink.SocketDiagTCP(family)
 		if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.ENOENT)) {
 			continue
+		}
+		// Older PVM guest kernels have no INET_DIAG at all. Preserve
+		// their reconnect contract. Never hide a failed destroy or a
+		// permission error on a kernel that provides diagnostics.
+		if family == unix.AF_INET && missingTCPDiag(err) {
+			log.Printf("guest TCP diagnostics unavailable, restored applications must time out stale peers: %v", err)
+			return nil
 		}
 		if err != nil {
 			return err
@@ -71,6 +82,10 @@ func retireGuestTCP(old []netlink.Addr, current net.IP) error {
 		}
 	}
 	return nil
+}
+
+func missingTCPDiag(err error) bool {
+	return errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.ENOENT)
 }
 
 // Linux inet_diag_req_v2 embeds an inet_diag_sockid with network-order

@@ -17,6 +17,7 @@ package main
 import (
 	"encoding/binary"
 	"net"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,7 @@ func TestRetireOnlyObsoleteGuestConnections(t *testing.T) {
 	require.NoError(t, err)
 	old := []netlink.Addr{*addr}
 	current := net.ParseIP("192.0.2.2")
+	require.NoError(t, retireGuestTCP(old, addr.IP))
 	s := &netlink.Socket{Family: unix.AF_INET, State: 1, ID: netlink.SocketID{
 		Source: addr.IP, Destination: net.ParseIP("192.0.2.3"), SourcePort: 123, DestinationPort: 456, Cookie: [2]uint32{42, 73},
 	}}
@@ -48,5 +50,14 @@ func TestRetireOnlyObsoleteGuestConnections(t *testing.T) {
 	for _, ip := range []net.IP{current, net.IPv4(127, 0, 0, 1), net.ParseIP("192.0.2.4")} {
 		s.ID.Source = ip
 		require.False(t, retiredTCP(s, old, current))
+	}
+}
+
+func TestMissingTCPDiag(t *testing.T) {
+	for _, err := range []error{os.NewSyscallError("socket", unix.EPROTONOSUPPORT), unix.ENOENT} {
+		require.True(t, missingTCPDiag(err))
+	}
+	for _, err := range []error{nil, unix.EPERM, unix.EACCES, unix.EIO, unix.EINVAL} {
+		require.False(t, missingTCPDiag(err))
 	}
 }
