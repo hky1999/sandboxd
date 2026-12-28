@@ -25,7 +25,26 @@ import (
 
 	"github.com/inclusionAI/sandboxd/pkg/networkmanager"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/vishvananda/netlink"
 )
+
+func TestRestoreTAPIdentity(t *testing.T) {
+	lease := firecrackerTestNetwork().Interface
+	lease.Index = 42
+	a := netlink.LinkAttrs{Name: lease.Name, Index: lease.Index, HardwareAddr: lease.HardwareAddr}
+	if !matchesRestoreTAP(&netlink.Tuntap{LinkAttrs: a}, lease) || matchesRestoreTAP(&netlink.Dummy{LinkAttrs: a}, lease) {
+		t.Fatal("only the leased TAP may be isolated")
+	}
+	for _, changed := range []netlink.LinkAttrs{
+		{Name: a.Name, Index: 43, HardwareAddr: a.HardwareAddr},
+		{Name: "different", Index: a.Index, HardwareAddr: a.HardwareAddr},
+		{Name: a.Name, Index: a.Index},
+	} {
+		if matchesRestoreTAP(&netlink.Tuntap{LinkAttrs: changed}, lease) {
+			t.Fatal("cannot change state on a replaced interface")
+		}
+	}
+}
 
 func TestPrepareFirecrackerStorage(t *testing.T) {
 	root := fakeEROFSImage(t, "root.erofs")

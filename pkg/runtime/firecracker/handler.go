@@ -1849,18 +1849,17 @@ func firecrackerStartupContext(ctx context.Context, exited <-chan error) (contex
 }
 
 func waitForFirecrackerAgent(ctx context.Context, vsockPath string) error {
+	return waitForAgentHandshake(ctx, vsockPath, firecrackerproto.MessageHealth, nil)
+}
+
+func waitForAgentHandshake(ctx context.Context, vsockPath string, kind firecrackerproto.MessageType, request any) error {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	attempts := 0
 	var lastErr error
 	for {
 		attempts++
-		err := requestFirecrackerAgent(
-			ctx,
-			vsockPath,
-			firecrackerproto.MessageHealth,
-			nil,
-		)
+		err := requestFirecrackerAgent(ctx, vsockPath, kind, request)
 		if err == nil {
 			if attempts > 1 {
 				logrus.Debugf(

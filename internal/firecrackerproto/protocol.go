@@ -65,7 +65,10 @@ const (
 	// occurred (completed, failed, or restored) so it can signal the
 	// cooperative handoff FIFO inside the guest (PR #30).
 	MessageCheckpoint MessageType = 10
-	MessageResponse   MessageType = 100
+	// On restore this replaces the health probe. The guest takes its
+	// source interface offline before the host reconnects the new TAP.
+	MessageQuiesceNetwork MessageType = 11
+	MessageResponse       MessageType = 100
 )
 
 // CheckpointRequest carries the checkpoint lifecycle event to the guest agent.

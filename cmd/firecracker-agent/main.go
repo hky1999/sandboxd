@@ -204,6 +204,17 @@ func handleConnection(connection *os.File) {
 	switch messageType {
 	case firecrackerproto.MessageHealth:
 		writeResponse(connection, nil)
+	case firecrackerproto.MessageQuiesceNetwork:
+		var request firecrackerproto.NetworkSpec
+		if err := firecrackerproto.Decode(payload, &request); err != nil {
+			writeResponse(connection, err)
+			return
+		}
+		link, err := netlink.LinkByName(request.Interface)
+		if err == nil {
+			err = netlink.LinkSetDown(link)
+		}
+		writeResponse(connection, err)
 	case firecrackerproto.MessageConfigure:
 		var request firecrackerproto.ConfigureRequest
 		if err := firecrackerproto.Decode(payload, &request); err != nil {
@@ -463,7 +474,7 @@ func configure(request firecrackerproto.ConfigureRequest) error {
 			return fmt.Errorf("remount sandbox root read-only: %w", err)
 		}
 	}
-	if err := configureNetwork(request.Network); err != nil {
+	if err := configureNetwork(request.Network, false); err != nil {
 		return err
 	}
 	handoff, err := prepareCheckpointHandoff(
@@ -1361,10 +1372,10 @@ func reconfigureNetwork(networkSpec firecrackerproto.NetworkSpec) error {
 	if !configured {
 		return errors.New("sandbox is not configured")
 	}
-	return configureNetwork(networkSpec)
+	return configureNetwork(networkSpec, true)
 }
 
-func configureNetwork(networkSpec firecrackerproto.NetworkSpec) error {
+func configureNetwork(networkSpec firecrackerproto.NetworkSpec, restore bool) error {
 	name := networkSpec.Interface
 	if name == "" {
 		name = "eth0"
@@ -1372,6 +1383,9 @@ func configureNetwork(networkSpec firecrackerproto.NetworkSpec) error {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
 		return fmt.Errorf("find guest interface %s: %w", name, err)
+	}
+	if restore && link.Attrs().Flags&net.FlagUp != 0 {
+		return errors.New("restored guest interface must be offline during address reassignment")
 	}
 	if networkSpec.MAC != "" {
 		hardwareAddr, err := net.ParseMAC(networkSpec.MAC)
@@ -1411,6 +1425,11 @@ func configureNetwork(networkSpec firecrackerproto.NetworkSpec) error {
 				existing.String(),
 				err,
 			)
+		}
+	}
+	if restore && len(addresses) != 0 {
+		if err := retireGuestTCP(addresses, ip); err != nil {
+			return fmt.Errorf("retire restored guest TCP connections: %w", err)
 		}
 	}
 	if err := netlink.AddrReplace(link, address); err != nil {

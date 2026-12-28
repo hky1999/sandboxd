@@ -241,6 +241,8 @@ Firecracker has no fixed process-wide request count for checkpoint or restore. W
 
 Restore still validates the destination cgroup and reserves transient node memory. It can wait for other transient reservations to return capacity, bounded by the request context. A release or a change in sampled capacity wakes waiters to recheck their own request. Stale samples and requests larger than available node memory fail admission.
 
+Before resuming a snapshot, sandboxd checks the leased TAP identity and keeps the host link down until the agent confirms over vsock that the guest interface is offline. The host then activates its link before the guest configures and uses its new address. Deploy the matching agent initrd with sandboxd. This prevents the restored peer from advertising the source MAC or answering ARP during reconfiguration. During address reassignment the restored guest takes its interface offline and retires TCP connections bound to the old IPv4 address. This requires guest kernel socket diagnostics with `CONFIG_INET_DIAG_DESTROY`. Listeners, loopback and unchanged addresses are left alone. Applications must reconnect and handle interrupted requests. A restored guest cannot promise continuity for external peers or remap listeners bound to a specific old IP.
+
 On cgroup v2, sandboxd keeps snapshot page-cache charges out of the sandbox
 cgroup without changing its memory limit. A container's cgroup namespace root
 can still be a non-root domain cgroup in the host hierarchy, so moving a process

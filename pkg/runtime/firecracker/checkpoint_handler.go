@@ -15,12 +15,14 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,8 +35,15 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 	"github.com/sirupsen/logrus"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+func matchesRestoreTAP(link netlink.Link, lease *net.Interface) bool {
+	a := link.Attrs()
+	return link.Type() == "tuntap" && a.Index > 0 && a.Index == lease.Index &&
+		a.Name == lease.Name && len(lease.HardwareAddr) != 0 && bytes.Equal(a.HardwareAddr, lease.HardwareAddr)
+}
 
 // Checkpoint writes a v2 checkpoint directory owned by the caller and keeps
 // the incremental lineage alive across generations:
@@ -1259,6 +1268,9 @@ func (handler *Handler) Restore(
 	if readonlyMemory != nil {
 		vmmMemory = readonlyMemory.Name()
 	}
+	// Attach the TAP while the guest is paused and its host link is up.
+	// Opening it while down can delay the kernel carrier notification
+	// until after our first request, costing an ARP retransmission.
 	if err := api.loadSnapshotRunning(
 		startupCtx,
 		checkpointFiles.State,
@@ -1268,7 +1280,7 @@ func (handler *Handler) Restore(
 		vsockPath,
 		virtioFSSocketPathIfConfigured(virtioFSState),
 		checkpointFiles.VirtioFSState,
-		!sealed,
+		false,
 	); err != nil {
 		return fmt.Errorf("load Firecracker checkpoint for %s: %w", startConfig.ID, err)
 	}
@@ -1285,15 +1297,33 @@ func (handler *Handler) Restore(
 				return err
 			}
 		}
-		if err := api.resume(startupCtx); err != nil {
-			return err
-		}
+	}
+	// The vCPUs resume with the source MAC, IP and TCP state. Until the
+	// agent has replaced them over vsock they must not participate in
+	// bridge learning, answer ARP or send resets to the source's peers.
+	tap, err := netlink.LinkByName(startConfig.Network.Interface.Name)
+	if err != nil {
+		return fmt.Errorf("find Firecracker restore TAP: %w", err)
+	}
+	if !matchesRestoreTAP(tap, startConfig.Network.Interface) {
+		return errors.New("Firecracker restore TAP no longer matches the leased endpoint")
+	}
+	if err := netlink.LinkSetDown(tap); err != nil {
+		return fmt.Errorf("isolate Firecracker restore TAP: %w", err)
+	}
+	if err := api.resume(startupCtx); err != nil {
+		return err
 	}
 	tLoaded := time.Now()
 	agentCtx, agentCancel := context.WithTimeout(startupCtx, firecrackerAgentTimeout)
 	defer agentCancel()
-	if err := waitForFirecrackerAgent(agentCtx, vsockPath); err != nil {
+	// Transfer isolation to the guest before changing its IP. Reconnect
+	// the host first so the guest's first ARP is never sent into a down TAP.
+	if err := waitForAgentHandshake(agentCtx, vsockPath, firecrackerproto.MessageQuiesceNetwork, plan.configure.Network); err != nil {
 		return err
+	}
+	if err := netlink.LinkSetUp(tap); err != nil {
+		return fmt.Errorf("activate restored Firecracker TAP: %w", err)
 	}
 	if err := requestFirecrackerAgent(
 		agentCtx,
