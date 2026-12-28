@@ -1195,7 +1195,7 @@ func (handler *Handler) Restore(
 	if daxFile != nil {
 		command.ExtraFiles = []*os.File{daxFile}
 	}
-	command.Env = sealedVMMEnv(sealed)
+	command.Env = sealedVMMEnv(sealed, false)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr

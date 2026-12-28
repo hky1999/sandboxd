@@ -917,7 +917,8 @@ func (handler *Handler) startOnce(ctx context.Context, startConfig runtimecore.S
 	if daxFile != nil {
 		command.ExtraFiles = []*os.File{daxFile}
 	}
-	command.Env = sealedVMMEnv(sealed)
+	directFull := sealed && handler.directSealedFull(storageDir)
+	command.Env = sealedVMMEnv(sealed, directFull)
 	command.Dir = stateDir
 	command.Stdout = stdout
 	command.Stderr = stderr
@@ -926,7 +927,7 @@ func (handler *Handler) startOnce(ctx context.Context, startConfig runtimecore.S
 		return fmt.Errorf("start Firecracker VMM: %w", err)
 	}
 	instance := &firecrackerInstance{
-		bufferedBoot: sealed,
+		bufferedBoot: sealed && !directFull,
 		state: firecrackerPersistedState{
 			DAXRoot:     plan.daxRoot,
 			ID:          startConfig.ID,

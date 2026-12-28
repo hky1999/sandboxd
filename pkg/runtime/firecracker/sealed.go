@@ -75,15 +75,42 @@ func validateSealedConfig(c config.FirecrackerConfig, runtimeName string) error 
 	return nil
 }
 
-func sealedVMMEnv(enabled bool) []string {
+// The publisher can clone a full memory file without reading it only on
+// the capture filesystem. Probe a regular file in the same private XFS
+// directory. Missing alignment information keeps buffered capture.
+func (h *Handler) directSealedFull(storage string) bool {
+	var target unix.Stat_t
+	if unix.Stat(h.sealedScratch, &target) != nil {
+		return false
+	}
+	var probe unix.Statx_t
+	path := filepath.Join(storage, "sealed", "epochs")
+	if unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_DIOALIGN, &probe) != nil ||
+		probe.Mask&unix.STATX_DIOALIGN == 0 ||
+		unix.Mkdev(probe.Dev_major, probe.Dev_minor) != target.Dev {
+		return false
+	}
+	return directFullAligned(probe.Dio_mem_align, probe.Dio_offset_align)
+}
+
+func directFullAligned(memory, offset uint32) bool {
+	// Guest addresses, lengths and sparse runs are all page aligned.
+	const page = 4096
+	return memory != 0 && offset != 0 && page%memory == 0 && page%offset == 0
+}
+
+func sealedVMMEnv(enabled, directFull bool) []string {
 	env := []string{}
 	for _, v := range os.Environ() {
-		if !strings.HasPrefix(v, "FC_SEALED_BLOCK_PATH=") {
+		if !strings.HasPrefix(v, "FC_SEALED_BLOCK_PATH=") && !strings.HasPrefix(v, "FC_SEALED_FULL_DIRECT=") {
 			env = append(env, v)
 		}
 	}
 	if enabled {
 		env = append(env, "FC_SEALED_BLOCK_PATH="+firecrackerCheckpointOverlayName)
+		if directFull {
+			env = append(env, "FC_SEALED_FULL_DIRECT=1")
+		}
 	}
 	return env
 }

@@ -95,10 +95,27 @@ func TestSealedDeleteUsesAttemptReceipt(t *testing.T) {
 
 func TestSealedVMMEnvironmentIsPerRestore(t *testing.T) {
 	t.Setenv("FC_SEALED_BLOCK_PATH", "inherited-by-mistake")
+	t.Setenv("FC_SEALED_FULL_DIRECT", "1")
 	for _, enabled := range []bool{false, true} {
-		env := sealedVMMEnv(enabled)
+		env := sealedVMMEnv(enabled, false)
+		if slices.Contains(env, "FC_SEALED_FULL_DIRECT=1") || slices.Contains(sealedVMMEnv(enabled, true), "FC_SEALED_FULL_DIRECT=1") != enabled {
+			t.Fatal("incorrect Full I/O policy")
+		}
 		if slices.Contains(env, "FC_SEALED_BLOCK_PATH=inherited-by-mistake") || slices.Contains(env, "FC_SEALED_BLOCK_PATH=overlay.ext4") != enabled {
 			t.Fatal("incorrect drive activation")
+		}
+	}
+}
+
+func TestSealedCaptureDirectAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		mem, off uint32
+		ok       bool
+	}{
+		{0, 512, false}, {512, 0, false}, {512, 512, true}, {4096, 512, true}, {4096, 4096, true}, {8192, 512, false}, {512, 8192, false}, {512, 3000, false},
+	} {
+		if directFullAligned(tc.mem, tc.off) != tc.ok {
+			t.Errorf("alignment %d/%d", tc.mem, tc.off)
 		}
 	}
 }
