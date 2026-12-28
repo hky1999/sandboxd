@@ -128,8 +128,8 @@ type firecrackerInstance struct {
 
 	// Sealed scheduling hints, guarded by operationMu. The helper still
 	// determines the snapshot type, including after daemon recovery.
-	bufferedBoot  bool
-	lastDiffBytes int64
+	bufferedBoot      bool
+	expectedDiffBytes int64
 
 	// Serialize background filesystem operations with retirement and ID reuse.
 	artifactsMu sync.Mutex

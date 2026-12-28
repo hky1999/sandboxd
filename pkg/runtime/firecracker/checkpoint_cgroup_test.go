@@ -196,14 +196,14 @@ func TestSealedCaptureCharge(t *testing.T) {
 	cold := vm.captureBytes(ram)
 	require.Positive(t, cold)
 	require.Less(t, cold, int64(ram)<<20)
-	vm.lastDiffBytes = 4 << 20
+	vm.expectedDiffBytes = 4 << 20
 	small := vm.captureBytes(ram)
 	require.Positive(t, small)
 	require.Less(t, small, cold)
-	vm.lastDiffBytes = 64 << 20
+	vm.expectedDiffBytes = 64 << 20
 	require.Greater(t, vm.captureBytes(ram), cold)
 	// Allocation may include delayed allocations beyond the file length.
-	vm.lastDiffBytes = 2 << 30
+	vm.expectedDiffBytes = 2 << 30
 	require.Equal(t, int64(ram)<<20, vm.captureBytes(ram))
 	require.Equal(t, int64(128)<<20, vm.captureBytes(128))
 	// A new execution never inherits this scheduling hint.
@@ -219,7 +219,7 @@ func TestSealedCaptureSharesBudgetWithFull(t *testing.T) {
 	require.NoError(t, err)
 	var releases []func()
 	for _, bytes := range []int64{0, 4 << 20, 8 << 20} {
-		vm := &firecrackerInstance{lastDiffBytes: bytes}
+		vm := &firecrackerInstance{expectedDiffBytes: bytes}
 		reservation, err := h.reserveCapture(ctx, vm.captureBytes(1024))
 		require.NoError(t, err)
 		releases = append(releases, reservation.release)
@@ -279,4 +279,18 @@ func TestSealedCapturePacing(t *testing.T) {
 		require.NoError(t, (&Handler{}).paceCapture(t.Context(), weight, time.Second))
 		require.Equal(t, idle, time.Now())
 	})
+}
+
+func TestSealedCaptureEstimateAfterSpike(t *testing.T) {
+	const ram = 1024 << 20
+	var vm firecrackerInstance
+	vm.observeDiff(48<<20, ram)
+	require.Equal(t, int64(32<<20), vm.expectedDiffBytes)
+	require.Equal(t, int64(80<<20), diffWorkspace(48<<20, ram))
+	vm.observeDiff(0, ram)
+	require.Equal(t, int64(32<<20), vm.expectedDiffBytes)
+	vm.observeDiff(4<<20, ram)
+	require.Equal(t, int64(4<<20), vm.expectedDiffBytes)
+	vm.observeDiff(ram*2, ram)
+	require.Equal(t, int64(ram), vm.captureBytes(1024))
 }

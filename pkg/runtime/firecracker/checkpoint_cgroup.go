@@ -36,11 +36,14 @@ const (
 
 type firecrackerProcessMover func(string, int) error
 
-const captureHeadroom = 8
+const (
+	captureHeadroom = 8
+	helperAllowance = 16 << 20
+)
 
 // Allow for preparation overlapping the previous publisher, plus expected
-// dirty output. After the first Diff use the last sparse
-// allocation, including unchanged pages that the publisher may later omit.
+// dirty output. Count local allocation, including unchanged pages that
+// the publisher may later omit.
 // Linux throttles buffered writes well before memory.max. Target 1/8 of
 // the limit for concurrent work, leaving headroom for ongoing writeback.
 func (instance *firecrackerInstance) captureBytes(memoryMiB uint32) int64 {
@@ -48,12 +51,29 @@ func (instance *firecrackerInstance) captureBytes(memoryMiB uint32) int64 {
 	if instance.bufferedBoot {
 		return ram
 	}
-	const overhead = 16 << 20 // helper and metadata allowance
-	dirty := instance.lastDiffBytes
+	return min(ram, captureHeadroom*diffWorkspace(instance.expectedDiffBytes, ram))
+}
+
+func diffWorkspace(dirty, ram int64) int64 {
 	if dirty <= 0 {
-		dirty = overhead
+		dirty = helperAllowance
 	}
-	return min(ram, captureHeadroom*(2*overhead+min(dirty, ram)))
+	return 2*helperAllowance + min(dirty, ram)
+}
+
+// A single unusually large dirty bitmap need not repeat. Split increases
+// between the previous estimate and this sample. A smaller actual capture
+// immediately supersedes the estimate. Neither path alters the page set.
+func (instance *firecrackerInstance) observeDiff(allocated, ram int64) {
+	if allocated <= 0 {
+		return
+	}
+	prior := instance.expectedDiffBytes
+	if prior <= 0 {
+		prior = helperAllowance
+	}
+	sample := min(allocated, ram)
+	instance.expectedDiffBytes = min(sample, (prior+sample)/2)
 }
 
 // A single checkpoint goroutine owns the reservation. Release headroom at
@@ -91,7 +111,7 @@ func (handler *Handler) reserveCapture(ctx context.Context, weight int64) (*capt
 	return &captureReservation{budget: handler.captureMemory, held: weight}, nil
 }
 
-// Stagger Diff captures after preparation, before the guest is quiesced.
+// Stagger captures after preparation, before the guest is quiesced.
 // Spread admitted work over the estimated duration of the two helper launches.
 // Never hold the lock over a timer, guest flush or VMM operation.
 func (handler *Handler) paceCapture(ctx context.Context, weight int64, preparation time.Duration) error {

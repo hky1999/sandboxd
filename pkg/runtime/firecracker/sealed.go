@@ -422,10 +422,8 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		}
 		defer reservation.release()
 	}
-	if snapshotType == firecrackerSnapshotTypeDiff {
-		if err := h.paceCapture(ctx, weight, preparedAt.Sub(admitted)); err != nil {
-			return err
-		}
+	if err := h.paceCapture(ctx, weight, preparedAt.Sub(admitted)); err != nil {
+		return err
 	}
 	flushing := time.Now()
 	h.prepareGuestCheckpoint(ctx, state)
@@ -480,14 +478,19 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	}
 	handedOff := time.Now()
 	instance.bufferedBoot = false
+	var allocated int64
 	if snapshotType == firecrackerSnapshotTypeDiff {
+		// Charge the current publisher for this capture, independently of
+		// the prediction for the next one. Never block to grow a reservation.
+		ram := int64(state.MemoryMiB) << 20
+		keep := weight / captureHeadroom
 		var info unix.Stat_t
 		if err := unix.Lstat(filepath.Join(local, "memory"), &info); err == nil {
-			instance.lastDiffBytes = info.Blocks * 512
+			allocated = info.Blocks * 512
+			keep = min(ram/captureHeadroom, diffWorkspace(allocated, ram))
+			instance.observeDiff(allocated, ram)
 		}
-		// The actual sparse allocation is known now. Do not queue while
-		// holding a partial reservation if the estimate was too small.
-		reservation.reduceTo(instance.captureBytes(state.MemoryMiB) / captureHeadroom)
+		reservation.reduceTo(keep)
 	}
 	if _, err := h.sealedBridgeCall(ctx, "finish", storage, c.Directory); err != nil {
 		return err
@@ -513,7 +516,7 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		return err
 	}
 	logrus.Infof("firecracker: sealed checkpoint %s type=%s live=%t charge=%d allocation=%d native=%s prepare=%s wait=%s flush=%s pause=%s capture=%s handoff=%s publish=%s",
-		c.ID, snapshotType, c.LeaveRunning, weight, instance.lastDiffBytes, native, preparedAt.Sub(admitted), admitted.Sub(started)+flushing.Sub(preparedAt), pausing.Sub(flushing),
+		c.ID, snapshotType, c.LeaveRunning, weight, allocated, native, preparedAt.Sub(admitted), admitted.Sub(started)+flushing.Sub(preparedAt), pausing.Sub(flushing),
 		paused.Sub(pausing), captured.Sub(paused), handedOff.Sub(captured), time.Since(handedOff))
 	if !c.LeaveRunning {
 		if h.views != nil {
