@@ -19,6 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestFirecrackerCheckpointCgroupMigration(t *testing.T) {
@@ -153,4 +157,32 @@ func TestFirecrackerCheckpointRejectsRootSourceCgroup(t *testing.T) {
 	if err == nil || moveCalled {
 		t.Fatalf("error = %v, move called = %t", err, moveCalled)
 	}
+}
+
+func TestReserveCaptureByMemory(t *testing.T) {
+	const limit = 2048 << 20
+	h := &Handler{checkpointMemoryMax: limit, captureMemory: semaphore.NewWeighted(limit)}
+	take := func(size uint32) func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		release, err := h.reserveCapture(ctx, size)
+		require.NoError(t, err)
+		return release
+	}
+	first, second := take(1536), take(512)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	_, err := h.reserveCapture(ctx, 512)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	first()
+	first()
+	take(1536)()
+	second()
+	take(4096)()
+	take(0)()
+	unbounded := &Handler{}
+	release, err := unbounded.reserveCapture(t.Context(), 8192)
+	require.NoError(t, err)
+	release()
 }

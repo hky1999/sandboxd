@@ -22,6 +22,7 @@ import (
 	"github.com/inclusionAI/sandboxd/config"
 	"github.com/inclusionAI/sandboxd/internal/firecrackerproto"
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
 
@@ -360,6 +361,15 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		return err
 	}
 	defer unix.Munmap(hdr)
+	started := time.Now()
+	// Bound workspace preparation with the same reservation as capture.
+	// Starting every helper at once can starve the still-running guests.
+	releaseCapture, err := h.reserveCapture(ctx, state.MemoryMiB)
+	if err != nil {
+		return err
+	}
+	defer releaseCapture()
+	admitted := time.Now()
 	prepared, err := h.sealedBridgeCall(ctx, "prepare", storage, c.Directory)
 	if err != nil {
 		return err
@@ -373,11 +383,14 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 		return fmt.Errorf("sealed drive requires a %s snapshot for this generation, got %q", snapshotType, c.SnapshotType)
 	}
 	local := filepath.Join(storage, "sealed", "capture-"+gen)
+	preparedAt := time.Now()
 	h.prepareGuestCheckpoint(ctx, state)
 	atomic.StoreUint32(sealedWord(hdr, 16), 0)
+	pausing := time.Now()
 	if err := api.pause(ctx); err != nil {
 		return err
 	}
+	paused := time.Now()
 	// Preserve the guest checkpoint FIFO's exactly-once release semantics.
 	released := false
 	defer func() {
@@ -400,6 +413,7 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	}); err != nil {
 		return err
 	}
+	captured := time.Now()
 	if c.LeaveRunning {
 		if err := api.resume(ctx); err != nil {
 			return err
@@ -409,6 +423,8 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 			return err
 		}
 	}
+	releaseCapture()
+	handedOff := time.Now()
 	if _, err := h.sealedBridgeCall(ctx, "finish", storage, c.Directory); err != nil {
 		return err
 	}
@@ -431,6 +447,9 @@ func (h *Handler) checkpointSealed(ctx context.Context, c runtimecore.Checkpoint
 	if err := finalizeFirecrackerCheckpointV2(ctx, out, manifest); err != nil {
 		return err
 	}
+	logrus.Infof("firecracker: sealed checkpoint %s type=%s live=%t prepare=%s wait=%s flush=%s pause=%s capture=%s handoff=%s publish=%s",
+		c.ID, snapshotType, c.LeaveRunning, preparedAt.Sub(admitted), admitted.Sub(started), pausing.Sub(preparedAt),
+		paused.Sub(pausing), captured.Sub(paused), handedOff.Sub(captured), time.Since(handedOff))
 	if !c.LeaveRunning {
 		if h.views != nil {
 			if err := h.setSealedStop(instance, c.Directory); err != nil {

@@ -57,6 +57,7 @@ type Module struct {
 	ephemeralStorageAvailable uint64
 	ephemeralStorageReady     bool
 	transientMemory           map[string]int64
+	transientChanged          chan struct{}
 	memoryCeiling             int64
 	started                   bool
 
@@ -396,20 +397,51 @@ func (m *Module) Capacity() (int64, int64) {
 // available capacity cannot cover the request. The returned release function
 // is idempotent so callers can use it on every terminal path.
 func (m *Module) ReserveTransientMemory(owner string, bytes int64) (func(), bool) {
+	return m.reserveTransientMemory(context.Background(), owner, bytes, false)
+}
+
+// ReserveTransientMemoryContext waits only for capacity held by other transient
+// users. Missing, stale or insufficient node capacity fails without queueing.
+func (m *Module) ReserveTransientMemoryContext(ctx context.Context, owner string, bytes int64) (func(), bool) {
+	return m.reserveTransientMemory(ctx, owner, bytes, true)
+}
+
+func (m *Module) reserveTransientMemory(ctx context.Context, owner string, bytes int64, wait bool) (func(), bool) {
 	if m == nil || owner == "" || bytes <= 0 {
 		return func() {}, false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.transientMemory == nil {
-		m.transientMemory = make(map[string]int64)
+	for {
+		m.mu.Lock()
+		_, exists := m.transientMemory[owner]
+		if ctx.Err() != nil || exists || m.availMem < bytes || !freshSample(time.Now(), m.lastRefresh.Load(), m.stalenessLimitLocked()) {
+			m.mu.Unlock()
+			return func() {}, false
+		}
+		if availableAfterTransientReservations(m.availMem, m.transientMemory) >= bytes {
+			if m.transientMemory == nil {
+				m.transientMemory = make(map[string]int64)
+			}
+			m.transientMemory[owner] = bytes
+			m.mu.Unlock()
+			return sync.OnceFunc(func() { m.ReleaseTransientMemory(owner) }), true
+		}
+		if !wait {
+			m.mu.Unlock()
+			return func() {}, false
+		}
+		if m.transientChanged == nil {
+			m.transientChanged = make(chan struct{})
+		}
+		changed := m.transientChanged
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return func() {}, false
+		case <-m.stopCh:
+			return func() {}, false
+		case <-changed:
+		}
 	}
-	_, mem := m.capacityLocked(time.Now())
-	if _, exists := m.transientMemory[owner]; exists || bytes > mem {
-		return func() {}, false
-	}
-	m.transientMemory[owner] = bytes
-	return func() { m.ReleaseTransientMemory(owner) }, true
 }
 
 // ReleaseTransientMemory returns a short-lived reservation to advertised node
@@ -420,8 +452,18 @@ func (m *Module) ReleaseTransientMemory(owner string) {
 		return
 	}
 	m.mu.Lock()
-	delete(m.transientMemory, owner)
+	if _, ok := m.transientMemory[owner]; ok {
+		delete(m.transientMemory, owner)
+		m.wakeTransientWaitersLocked()
+	}
 	m.mu.Unlock()
+}
+
+func (m *Module) wakeTransientWaitersLocked() {
+	if m.transientChanged != nil {
+		close(m.transientChanged)
+		m.transientChanged = nil
+	}
 }
 
 func availableAfterTransientReservations(available int64, reservations map[string]int64) int64 {
@@ -476,6 +518,7 @@ func (m *Module) refreshOnce() {
 	}
 
 	m.mu.Lock()
+	previousMemory := m.availMem
 	if cpu >= 0 {
 		if m.memoryCeiling > 0 && mem > m.memoryCeiling {
 			mem = m.memoryCeiling
@@ -495,6 +538,9 @@ func (m *Module) refreshOnce() {
 		m.availMem = 0
 		logrus.Warn(
 			"resourcemanager: provider data stale; publishing zero capacity")
+	}
+	if m.availMem != previousMemory {
+		m.wakeTransientWaitersLocked()
 	}
 	m.mu.Unlock()
 	if cpu >= 0 {

@@ -15,11 +15,13 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -34,6 +36,26 @@ const (
 )
 
 type firecrackerProcessMover func(string, int) error
+
+// reserveCapture accounts for the worst case (even a Diff can dirty all RAM).
+// Queue before guest preparation, never while paused. The kernel can reclaim
+// snapshot pages as a single large VM streams through a smaller cgroup.
+func (handler *Handler) reserveCapture(ctx context.Context, memoryMiB uint32) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if handler.captureMemory == nil {
+		return func() {}, nil
+	}
+	weight := int64(memoryMiB) << 20
+	if weight == 0 || weight > handler.checkpointMemoryMax {
+		weight = handler.checkpointMemoryMax
+	}
+	if err := handler.captureMemory.Acquire(ctx, weight); err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() { handler.captureMemory.Release(weight) }), nil
+}
 
 // withCheckpointSnapshotMemoryCharge moves the whole paused VMM to its snapshot
 // cgroup v2 leaf. Existing guest memory keeps its sandbox charge while new

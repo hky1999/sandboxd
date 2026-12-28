@@ -678,3 +678,71 @@ func TestRefreshOnceProviderStalePublishesZeroCapacity(t *testing.T) {
 		"provider recovery did not republish real capacity")
 	assert.True(t, m.Healthy())
 }
+
+func TestTransientMemoryWaitsForCapacity(t *testing.T) {
+	m := &Module{availMem: 100}
+	m.lastRefresh.Store(time.Now().UnixNano())
+	release, ok := m.ReserveTransientMemory("first", 70)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		owner string
+		size  int64
+	}{{"first", 10}, {"oversize", 101}} {
+		_, ok := m.ReserveTransientMemoryContext(t.Context(), tc.owner, tc.size)
+		require.False(t, ok)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan bool, 1)
+	start := func() {
+		go func() {
+			free, ok := m.ReserveTransientMemoryContext(ctx, "next", 50)
+			free()
+			done <- ok
+		}()
+	}
+	start()
+	require.Eventually(t, func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.transientChanged != nil
+	}, time.Second, time.Millisecond)
+	cancel()
+	require.False(t, <-done)
+	ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start()
+	release()
+	require.True(t, <-done)
+	_, available := m.Capacity()
+	require.Equal(t, int64(100), available)
+}
+
+func TestTransientMemoryRechecksRefreshedCapacity(t *testing.T) {
+	m := &Module{availMem: 100, nodeResource: &stubNodeResourceManager{mem: 150}}
+	m.lastRefresh.Store(time.Now().UnixNano())
+	first, ok := m.ReserveTransientMemory("first", 70)
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() {
+		release, ok := m.ReserveTransientMemoryContext(ctx, "second", 60)
+		release()
+		done <- ok
+	}()
+	require.Eventually(t, func() bool {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.transientChanged != nil
+	}, time.Second, time.Millisecond)
+	m.refreshOnce()
+	require.True(t, <-done)
+	first()
+	next, ok := m.ReserveTransientMemory("first", 80)
+	require.True(t, ok)
+	defer next()
+	first()
+	_, available := m.Capacity()
+	require.Equal(t, int64(70), available)
+}

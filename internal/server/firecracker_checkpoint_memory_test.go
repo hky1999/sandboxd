@@ -18,7 +18,6 @@ import (
 	"context"
 	"math"
 	"testing"
-	"time"
 
 	runtime "github.com/inclusionAI/sandboxd/api/runtime/v1"
 	"github.com/stretchr/testify/assert"
@@ -46,48 +45,16 @@ func TestAddResourceMemory(t *testing.T) {
 	assert.Equal(t, int64(math.MaxInt64), resources.MemoryLimitInBytes)
 }
 
-func TestFirecrackerMemorySlotsSeparateCaptureAndRestore(t *testing.T) {
-	service := &sandboxService{}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	acquire := func(checkpoint bool) func() {
-		t.Helper()
-		release, err := service.acquireFirecrackerMemorySlot(ctx, checkpoint)
-		require.NoError(t, err)
-		return release
-	}
-	blocked := func(checkpoint bool) {
-		t.Helper()
-		wait, stop := context.WithTimeout(ctx, 10*time.Millisecond)
-		defer stop()
-		_, err := service.acquireFirecrackerMemorySlot(wait, checkpoint)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-	}
-
-	capture := acquire(true)
-	for range firecrackerRestoreConcurrency - 1 {
-		defer acquire(false)()
-	}
-	restore := acquire(false)
-	blocked(true)
-	blocked(false)
-
-	capture()
-	defer acquire(true)()
-	blocked(false)
-	restore()
-	defer acquire(false)()
-	blocked(true)
-}
-
-func TestFirecrackerMemorySlotsRejectCanceledContext(t *testing.T) {
+func TestFirecrackerMemoryRejectsCanceledContext(t *testing.T) {
 	service := &sandboxService{}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	for _, checkpoint := range []bool{true, false} {
-		release, err := service.acquireFirecrackerMemorySlot(ctx, checkpoint)
+		err := service.withTransientFirecrackerCheckpointMemory(ctx, "firecracker", "vm", "", nil, nil, checkpoint, func() error {
+			t.Fatal("canceled operation started")
+			return nil
+		})
 		require.ErrorIs(t, err, context.Canceled)
-		require.Nil(t, release)
 	}
 }
 

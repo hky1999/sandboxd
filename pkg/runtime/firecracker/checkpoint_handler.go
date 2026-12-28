@@ -152,6 +152,13 @@ func (handler *Handler) Checkpoint(
 	}
 	tPrepared := time.Now()
 
+	releaseCapture, err := handler.reserveCapture(ctx, state.MemoryMiB)
+	if err != nil {
+		discardUnsealedFirecrackerCheckpoint(files)
+		return err
+	}
+	defer releaseCapture()
+	tAdmitted := time.Now()
 	handler.prepareGuestCheckpoint(ctx, state)
 	tFlushed := time.Now()
 
@@ -261,6 +268,7 @@ func (handler *Handler) Checkpoint(
 			}
 		}
 	}
+	releaseCapture()
 	tResumed := time.Now()
 
 	// Post-resume tail: seal the logical generation and adopt its base without
@@ -324,11 +332,11 @@ func (handler *Handler) Checkpoint(
 	tEnd := time.Now()
 	logrus.Infof(
 		"firecracker: checkpointed sandbox %s type=%s memory=%dMiB dir=%s "+
-			"phases: layout=%dms flush=%dms pause=%dms snapshot=%dms overlay=%dms "+
+			"phases: layout=%dms wait=%dms flush=%dms pause=%dms snapshot=%dms overlay=%dms "+
 			"resume=%dms seal=%dms total=%dms "+
 			"manifest=%dms adopt=%dms persist=%dms writeback_queue=%dms",
 		sandboxID, snapshotType, memoryInfo.Size()>>20, config.Directory,
-		phaseMS(tStarted, tPrepared), phaseMS(tPrepared, tFlushed),
+		phaseMS(tStarted, tPrepared), phaseMS(tPrepared, tAdmitted), phaseMS(tAdmitted, tFlushed),
 		phaseMS(tFlushed, tPaused), phaseMS(tOverlay, tSnapshotted),
 		phaseMS(tPaused, tOverlay),
 		phaseMS(tSnapshotted, tResumed), phaseMS(tResumed, tEnd),

@@ -27,10 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const (
-	minimumFirecrackerCheckpointHeadroom = int64(512 * 1024 * 1024)
-	firecrackerRestoreConcurrency        = 8
-)
+const minimumFirecrackerCheckpointHeadroom = int64(512 * 1024 * 1024)
 
 func firecrackerCheckpointReservationOwner(sandboxID string) string {
 	return "firecracker-checkpoint:" + sandboxID
@@ -83,13 +80,11 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 	if !config.IsFirecrackerFamily(runtimeName) {
 		return operation()
 	}
-	releaseSlot, err := h.acquireFirecrackerMemorySlot(ctx, isCheckpoint)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer releaseSlot()
 
-	// On cgroup v2 the paused VMM is moved to an unbounded sibling cgroup only
+	// On cgroup v2 the paused VMM is moved to a separate sibling cgroup only
 	// while Firecracker writes the snapshot, so checkpoint needs no limit change.
 	if isCheckpoint && cgroups.Mode() == cgroups.Unified {
 		return operation()
@@ -140,11 +135,14 @@ func (h *sandboxService) withTransientFirecrackerCheckpointMemory(
 			sandboxID, err,
 		)
 	}
-	releaseReservation, reserved := h.resourceMod.ReserveTransientMemory(
+	releaseReservation, reserved := h.resourceMod.ReserveTransientMemoryContext(ctx,
 		firecrackerCheckpointReservationOwner(sandboxID),
 		headroom,
 	)
 	if !reserved {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return fmt.Errorf(
 			"insufficient node memory for Firecracker checkpoint: need %d bytes of transient headroom",
 			headroom,
@@ -186,31 +184,5 @@ func shouldRaiseFirecrackerCheckpointMemoryLimit(
 			"unexpected live limit %d; expected normal %d or expanded %d",
 			liveLimit, normalLimit, expandedLimit,
 		)
-	}
-}
-
-// Serialize captures to limit writeback contention while guests are paused.
-// Restores have a separate bound and still reserve headroom per sandbox.
-func (h *sandboxService) acquireFirecrackerMemorySlot(
-	ctx context.Context, isCheckpoint bool,
-) (func(), error) {
-	h.firecrackerMemorySlotsOnce.Do(func() {
-		h.firecrackerCheckpointMemorySlots = make(chan struct{}, 1)
-		h.firecrackerRestoreMemorySlots = make(chan struct{}, firecrackerRestoreConcurrency)
-	})
-	slots := h.firecrackerRestoreMemorySlots
-	if isCheckpoint {
-		slots = h.firecrackerCheckpointMemorySlots
-	}
-
-	select {
-	case slots <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-slots
-			return nil, err
-		}
-		return func() { <-slots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }

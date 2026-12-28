@@ -41,6 +41,7 @@ import (
 	runtimecore "github.com/inclusionAI/sandboxd/pkg/runtime"
 	runtimecommon "github.com/inclusionAI/sandboxd/pkg/runtime/internal/common"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -229,6 +230,7 @@ type Handler struct {
 	daxImages           map[string]struct{}
 	checkpointCgroup    string
 	checkpointMemoryMax int64
+	captureMemory       *semaphore.Weighted
 
 	sealedHelper          string
 	sealedScratch         string
@@ -586,6 +588,9 @@ func NewHandlerForRuntime(
 	}
 	handler.checkpointCgroup = checkpointGroup
 	handler.checkpointMemoryMax = checkpointMax
+	if checkpointMax > 0 {
+		handler.captureMemory = semaphore.NewWeighted(checkpointMax)
+	}
 	if _, err := handler.recoverInstances(context.Background()); err != nil {
 		logrus.WithError(err).Warnf("%s: initial inventory unavailable", handler.runtimeName)
 	}
