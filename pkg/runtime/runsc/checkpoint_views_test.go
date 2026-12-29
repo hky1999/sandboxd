@@ -242,3 +242,33 @@ exit ` + tc.exit + "\n"
 		require.Equal(t, []string{filepath.Base(dir)}, receipt.Retained)
 	}
 }
+
+func TestRetainedPageReadView(t *testing.T) {
+	c := testViews(t)
+	head := publishFixture(t, c, "src", artifactPath(c.roots.rw, uuid.NewString()), "G1")
+	c.roots.ro = t.TempDir()
+	scope := filepath.Join(c.roots.ro, "store-scope")
+	require.NoError(t, os.WriteFile(scope, []byte(c.namespace), 0600))
+	var p copyProvider
+	defer p.close()
+	require.NoError(t, c.candidates(inputs{Head: &head}, &p))
+	require.Error(t, c.pageReader(&head, &p))
+	dir := filepath.Join(artifactPath(c.roots.ro, head.Slot), "runsc")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	pages := filepath.Join(dir, checkpointPagesName)
+	require.NoError(t, os.Symlink(filepath.Join(artifactPath(c.roots.rw, head.Slot), "runsc", checkpointPagesName), pages))
+	require.Error(t, c.pageReader(&head, &p))
+	require.NoError(t, os.Remove(pages))
+	require.NoError(t, os.WriteFile(pages, []byte("truncated"), 0600))
+	require.Error(t, c.pageReader(&head, &p))
+	require.NoError(t, os.WriteFile(pages, []byte("G1"), 0600))
+	require.NoError(t, c.pageReader(&head, &p))
+	require.Len(t, p.files, 2)
+	require.Equal(t, 4, p.PageView.DirFD)
+	require.NotEqual(t, p.Candidates[0].Copier.Ino, p.PageView.File.Ino)
+	st, err := checkpointFileStat(int(p.files[1].Fd()), checkpointPagesName)
+	require.NoError(t, err)
+	require.Equal(t, st.Ino, p.PageView.File.Ino)
+	require.NoError(t, os.WriteFile(scope, []byte(uuid.NewString()), 0600))
+	require.Error(t, c.pageReader(&head, &p))
+}

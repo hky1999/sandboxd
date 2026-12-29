@@ -20,7 +20,12 @@ type copyCandidate struct {
 	Reader, Copier           fileID
 	DirFD                    int
 }
+type pageView struct {
+	DirFD int
+	File  fileID
+}
 type copyProvider struct {
+	PageView    *pageView `json:",omitempty"`
 	Version     int
 	VerifyDirFD int
 	Candidates  []copyCandidate
@@ -103,6 +108,36 @@ func (c *checkpointViews) candidates(o inputs, p *copyProvider) error {
 	return nil
 }
 
+// A newly committed head was opened on the publication mount. Supply the
+// matching read view for buffered page reads without changing the retained
+// identity used to select the generation or replay a stopped capture.
+func (c *checkpointViews) pageReader(head *imageRef, p *copyProvider) error {
+	r := c.roots
+	if err := c.verify(r.ro); err != nil {
+		return err
+	}
+	path := filepath.Join(artifactPath(r.ro, head.Slot), "runsc")
+	dir, err := openCheckpointSubdir(r.ro, &r.roDev, path)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	st, err := checkpointFileStat(dir, checkpointPagesName)
+	if err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != head.Pages.Size || uint64(st.Dev) != r.roDev {
+		return errors.New("retained page read view changed")
+	}
+	fd, err := unix.Openat(dir, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	p.PageView = &pageView{DirFD: 3 + len(p.files), File: fileID{uint64(st.Dev), st.Ino, st.Size}}
+	p.files = append(p.files, os.NewFile(uintptr(fd), path))
+	return nil
+}
+
 func (c *Client) hasStopIntent(id string) (bool, error) {
 	state, err := c.loadState(id)
 	if err != nil {
@@ -147,6 +182,13 @@ func (c *Client) publishRetained(ctx context.Context, id, dest string, online bo
 	defer p.close()
 	if err := store.candidates(in, &p); err != nil {
 		return err
+	}
+	// A restored head already has an open read descriptor until the first
+	// commit. Stopping retries have no live Sentry to borrow it from.
+	if in.Head != nil && (!online || in.Origin == nil || in.Head.Slot != in.Origin.Slot) {
+		if err := store.pageReader(in.Head, &p); err != nil {
+			return err
+		}
 	}
 	r := store.roots
 	ro, err := openCheckpointSubdir(r.ro, &r.roDev, artifactPath(r.ro, slot))
